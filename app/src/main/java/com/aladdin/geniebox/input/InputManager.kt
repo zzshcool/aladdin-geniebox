@@ -124,18 +124,44 @@ class InputManager(
         setInputMode(if (active) InputMode.PAUSE_MENU else InputMode.IN_GAME)
     }
 
+    private fun isGameController(dev: InputDevice): Boolean {
+        if (dev.isVirtual) return false
+        val sources = dev.sources
+        val hasGamepad = (sources and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+        if (hasGamepad) return true
+
+        val hasJoystick = (sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+        if (!hasJoystick) return false
+
+        // 排除同時帶有滑鼠/觸控筆/遙控器特徵的電視藍牙遙控器 (避免搶走 1P)
+        val hasMouseOrStylus = (sources and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
+            (sources and InputDevice.SOURCE_STYLUS) == InputDevice.SOURCE_STYLUS
+        if (hasMouseOrStylus) return false
+
+        val lowerName = (dev.name ?: "").lowercase()
+        if (lowerName.contains("remote") || lowerName.contains("consumer control") || lowerName.contains("airmouse")) {
+            return false
+        }
+
+        // 至少需具備雙軸方向 (X+Y 或 HAT_X+HAT_Y) 才視為遊戲手把
+        val hasXY = dev.getMotionRange(MotionEvent.AXIS_X) != null && dev.getMotionRange(MotionEvent.AXIS_Y) != null
+        val hasHat = dev.getMotionRange(MotionEvent.AXIS_HAT_X) != null && dev.getMotionRange(MotionEvent.AXIS_HAT_Y) != null
+        return hasXY || hasHat
+    }
+
     fun refreshConnectedDevices() {
         val deviceIds = androidInputManager.inputDeviceIds
         val foundDevices = mutableListOf<InputDevice>()
 
         for (id in deviceIds) {
             val dev = androidInputManager.getInputDevice(id) ?: continue
-            val sources = dev.sources
-            if ((sources and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
-                (sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
+            if (isGameController(dev)) {
                 foundDevices.add(dev)
             }
         }
+
+        // 具備標準 SOURCE_GAMEPAD 的裝置優先於僅有 SOURCE_JOYSTICK 的裝置
+        foundDevices.sortByDescending { (it.sources and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD }
 
         // 自動分配尚未指派的手把到可用槽位
         for (dev in foundDevices) {
@@ -269,19 +295,19 @@ class InputManager(
                 // TV 首頁/設定導航模式：處理 UI 快捷鍵 (Y 收藏, X 搜尋, L1/R1 切換分頁)
                 if (event.action == KeyEvent.ACTION_DOWN) {
                     when (event.keyCode) {
-                        KeyEvent.KEYCODE_BUTTON_Y -> {
+                        KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_1 -> {
                             uiShortcutListener?.onToggleFavorite()
                             return true
                         }
-                        KeyEvent.KEYCODE_BUTTON_X -> {
+                        KeyEvent.KEYCODE_BUTTON_X, KeyEvent.KEYCODE_BUTTON_4 -> {
                             uiShortcutListener?.onFocusSearch()
                             return true
                         }
-                        KeyEvent.KEYCODE_BUTTON_L1 -> {
+                        KeyEvent.KEYCODE_BUTTON_L1, KeyEvent.KEYCODE_BUTTON_7 -> {
                             uiShortcutListener?.onPreviousCategory()
                             return true
                         }
-                        KeyEvent.KEYCODE_BUTTON_R1 -> {
+                        KeyEvent.KEYCODE_BUTTON_R1, KeyEvent.KEYCODE_BUTTON_8 -> {
                             uiShortcutListener?.onNextCategory()
                             return true
                         }
@@ -337,15 +363,16 @@ class InputManager(
         val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
         val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
 
-        var hatButtons = 0
-        if (hatX < -0.5f) hatButtons = hatButtons or (1 shl RetroPadKey.LEFT)
-        if (hatX > 0.5f) hatButtons = hatButtons or (1 shl RetroPadKey.RIGHT)
-        if (hatY < -0.5f) hatButtons = hatButtons or (1 shl RetroPadKey.UP)
-        if (hatY > 0.5f) hatButtons = hatButtons or (1 shl RetroPadKey.DOWN)
+        // 同時支援 HAT 十字鍵與左類比軸 (部分公版 USB/2.4G 手把按方向鍵會送出 AXIS_X/Y 而非 HAT)
+        var dirButtons = 0
+        if (hatX < -0.5f || lx < -0.5f) dirButtons = dirButtons or (1 shl RetroPadKey.LEFT)
+        if (hatX > 0.5f || lx > 0.5f) dirButtons = dirButtons or (1 shl RetroPadKey.RIGHT)
+        if (hatY < -0.5f || ly < -0.5f) dirButtons = dirButtons or (1 shl RetroPadKey.UP)
+        if (hatY > 0.5f || ly > 0.5f) dirButtons = dirButtons or (1 shl RetroPadKey.DOWN)
 
         val hatMask = (1 shl RetroPadKey.LEFT) or (1 shl RetroPadKey.RIGHT) or
                       (1 shl RetroPadKey.UP) or (1 shl RetroPadKey.DOWN)
-        slot.digitalButtons = (slot.digitalButtons and hatMask.inv()) or hatButtons
+        slot.digitalButtons = (slot.digitalButtons and hatMask.inv()) or dirButtons
 
         flushPlayerInput(playerIdx)
         return true

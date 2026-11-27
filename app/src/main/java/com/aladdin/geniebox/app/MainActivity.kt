@@ -2,9 +2,12 @@ package com.aladdin.geniebox.app
 
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import kotlin.math.abs
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -43,6 +46,9 @@ sealed class AppDestination {
 class MainActivity : ComponentActivity() {
 
     private val app get() = GenieApplication.instance
+    private var lastUiAxisDirX = 0
+    private var lastUiAxisDirY = 0
+    private var lastUiAxisRepeatTime = 0L
 
     override fun attachBaseContext(newBase: android.content.Context) {
         super.attachBaseContext(AppLanguage.wrap(newBase))
@@ -112,8 +118,12 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // 同步輸入模式 (Finding 11)
+                // 同步輸入模式 (Finding 11) + Android 11+ 遊戲低延遲模式 (HDMI ALLM)
                 LaunchedEffect(targetDestination) {
+                    val isPlayer = targetDestination is AppDestination.Player
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        window.setPreferMinimalPostProcessing(isPlayer)
+                    }
                     when (targetDestination) {
                         is AppDestination.Player -> app.inputManager.setInputMode(
                             if (app.emulatorSession.sessionState.value is EmulationSessionState.Paused)
@@ -222,6 +232,22 @@ class MainActivity : ComponentActivity() {
         if (handled) {
             return true
         }
+        // 公版 USB 手把在 UI / 暫停選單中將 BUTTON_3 (Cross/A) 視為確認、BUTTON_2 (Circle/B) 視為返回
+        if (app.inputManager.inputMode != InputMode.IN_GAME) {
+            val mappedCode = when (event.keyCode) {
+                KeyEvent.KEYCODE_BUTTON_3 -> KeyEvent.KEYCODE_DPAD_CENTER
+                KeyEvent.KEYCODE_BUTTON_2 -> KeyEvent.KEYCODE_BACK
+                else -> null
+            }
+            if (mappedCode != null) {
+                val translated = KeyEvent(
+                    event.downTime, event.eventTime, event.action, mappedCode,
+                    event.repeatCount, event.metaState, event.deviceId, event.scanCode,
+                    event.flags, event.source
+                )
+                return super.dispatchKeyEvent(translated)
+            }
+        }
         return super.dispatchKeyEvent(event)
     }
 
@@ -229,6 +255,54 @@ class MainActivity : ComponentActivity() {
         val handled = app.inputManager.handleMotionEvent(event)
         if (handled) {
             return true
+        }
+        // 非遊戲模式 (首頁 / 設定 / 暫停選單)：將公版手把的 AXIS_X / AXIS_Y 轉為 DPAD 焦點移動
+        if (app.inputManager.inputMode != InputMode.IN_GAME &&
+            event.action == MotionEvent.ACTION_MOVE &&
+            (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+        ) {
+            val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
+            val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
+            // 若手把已送出標準 HAT 軸則交由系統原本處理，避免重複觸發
+            if (abs(hatX) < 0.5f && abs(hatY) < 0.5f) {
+                val x = event.getAxisValue(MotionEvent.AXIS_X)
+                val y = event.getAxisValue(MotionEvent.AXIS_Y)
+                val dirX = when {
+                    x < -0.5f -> -1
+                    x > 0.5f -> 1
+                    else -> 0
+                }
+                val dirY = when {
+                    y < -0.5f -> -1
+                    y > 0.5f -> 1
+                    else -> 0
+                }
+                val now = SystemClock.uptimeMillis()
+                val changed = dirX != lastUiAxisDirX || dirY != lastUiAxisDirY
+                val canRepeat = (dirX != 0 || dirY != 0) && (now - lastUiAxisRepeatTime >= 180L)
+                if (changed || canRepeat) {
+                    val keyCode = when {
+                        dirX < 0 -> KeyEvent.KEYCODE_DPAD_LEFT
+                        dirX > 0 -> KeyEvent.KEYCODE_DPAD_RIGHT
+                        dirY < 0 -> KeyEvent.KEYCODE_DPAD_UP
+                        dirY > 0 -> KeyEvent.KEYCODE_DPAD_DOWN
+                        else -> null
+                    }
+                    lastUiAxisDirX = dirX
+                    lastUiAxisDirY = dirY
+                    if (keyCode != null) {
+                        lastUiAxisRepeatTime = now
+                        val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0, event.deviceId, 0, 0, event.source)
+                        val up = KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, 0, event.deviceId, 0, 0, event.source)
+                        dispatchKeyEvent(down)
+                        dispatchKeyEvent(up)
+                        return true
+                    }
+                }
+            } else {
+                lastUiAxisDirX = 0
+                lastUiAxisDirY = 0
+            }
         }
         return super.dispatchGenericMotionEvent(event)
     }

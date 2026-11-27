@@ -458,11 +458,12 @@ class EmulatorSession(
 
     private fun startAudioStream() {
         val sampleRate = nativeEmulator.nativeGetSampleRate().toInt().coerceAtLeast(11025)
-        val bufferSize = AudioTrack.getMinBufferSize(
+        val minBuffer = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_STEREO,
             AudioFormat.ENCODING_PCM_16BIT
-        ) * 2
+        )
+        val bufferSize = minBuffer.coerceAtLeast(2048)
 
         audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
@@ -480,12 +481,13 @@ class EmulatorSession(
             )
             .setBufferSizeInBytes(bufferSize)
             .setTransferMode(AudioTrack.MODE_STREAM)
+            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
 
         audioTrack?.play()
 
         audioJob = coroutineScope.launch(Dispatchers.IO) {
-            val audioBuffer = ShortArray(2048)
+            val audioBuffer = ShortArray(1024)
             val outputBuffer = ShortArray(audioBuffer.size)
             val history = DoubleArray(128)
             var historyFrame = 0
@@ -555,7 +557,7 @@ class EmulatorSession(
                     sourceFramePosition -= frameCount
                     audioTrack?.write(outputBuffer, 0, outputSamples)
                 } else {
-                    delay(2)
+                    delay(1)
                 }
             }
         }
@@ -582,6 +584,7 @@ class EmulatorSession(
 
         // 綁定在固定單一執行緒運行 (Finding 4)
         emulationJob = coroutineScope.launch(emulationDispatcher) {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
             var nextFrameTime = System.nanoTime()
             var frameCounter = 0
             var lastFpsCalc = System.currentTimeMillis()
@@ -659,9 +662,13 @@ class EmulatorSession(
                 val acceleratedPeriodNs = (framePeriodNs / speed).toLong()
                 nextFrameTime += acceleratedPeriodNs
                 val sleepNs = nextFrameTime - System.nanoTime()
-                if (sleepNs > 1_000_000) {
-                    delay(sleepNs / 1_000_000)
-                } else if (sleepNs < -acceleratedPeriodNs * 2) {
+                if (sleepNs > 2_000_000L) {
+                    delay((sleepNs - 1_500_000L) / 1_000_000L)
+                }
+                val remainingNs = nextFrameTime - System.nanoTime()
+                if (remainingNs > 0L) {
+                    java.util.concurrent.locks.LockSupport.parkNanos(remainingNs)
+                } else if (remainingNs < -acceleratedPeriodNs * 2) {
                     nextFrameTime = System.nanoTime()
                 }
             }

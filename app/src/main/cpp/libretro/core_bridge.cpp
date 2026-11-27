@@ -154,7 +154,7 @@ bool CoreBridge::loadGame(const std::string& romPath, const std::vector<uint8_t>
                                           mCapabilities.aspectRatio);
     GLRenderer::getInstance().setTargetFps(mCapabilities.fps);
 
-    AudioRingBuffer::getInstance().init(4096, mCapabilities.sampleRate);
+    AudioRingBuffer::getInstance().init(2048, mCapabilities.sampleRate);
 
     mCapabilities.stateSize = m_retro_serialize_size();
     mCapabilities.supportsSaveState = (mCapabilities.stateSize > 0);

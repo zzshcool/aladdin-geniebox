@@ -122,6 +122,9 @@ bool GLRenderer::initEGLInternal() {
         return false;
     }
 
+    // 由模擬迴圈自行精準控制幀率，關閉多餘 EGL swap 阻塞以降低畫面排隊延遲
+    eglSwapInterval(mDisplay, 0);
+
     if (mProgram == 0) {
         initGL();
     }
@@ -419,6 +422,8 @@ void GLRenderer::render() {
     glDisableVertexAttribArray(mTexCoordHandle);
 
     eglSwapBuffers(mDisplay, mSurface);
+    // Hard GPU Sync (軟體核心)：防止 Mali 等行動 GPU 驅動預排多幀導致操作延遲
+    glFinish();
 }
 
 void GLRenderer::setHwRenderCallback(const retro_hw_render_callback& cb) {
