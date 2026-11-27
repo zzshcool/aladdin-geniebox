@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="update_check">Check for updates</string>
+    <string name="update_checking">Checking…</string>
+    <string name="update_current">You are up to date</string>
+    <string name="update_unavailable">Could not check for updates</string>
+    <string name="update_available">Version %1$s is available on APKPure</string>
+    <string name="update_open_store">Open APKPure</string>
+    <string name="update_close">Close</string>
+</resources>

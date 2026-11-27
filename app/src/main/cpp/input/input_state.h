@@ -25,6 +25,11 @@ public:
     void updatePlayerInput(unsigned port, uint16_t buttons, int16_t lx, int16_t ly, int16_t rx, int16_t ry, bool connected) {
         if (port >= 4) return;
         std::lock_guard<std::mutex> lock(mMutex);
+        if (connected) {
+            mReleasedSincePoll[port] |= mPendingInputs[port].digitalButtons & ~buttons;
+        } else {
+            mReleasedSincePoll[port] = 0;
+        }
         mPendingInputs[port].digitalButtons = buttons;
         mPendingInputs[port].analogLeftX = lx;
         mPendingInputs[port].analogLeftY = ly;
@@ -35,7 +40,12 @@ public:
 
     void pollInputs() {
         std::lock_guard<std::mutex> lock(mMutex);
-        mSampledInputs = mPendingInputs;
+        for (unsigned port = 0; port < mPendingInputs.size(); ++port) {
+            const auto releaseMask = mSampledInputs[port].digitalButtons & mReleasedSincePoll[port];
+            mSampledInputs[port] = mPendingInputs[port];
+            mSampledInputs[port].digitalButtons &= ~releaseMask;
+        }
+        mReleasedSincePoll.fill(0);
     }
 
     int16_t getInputState(unsigned port, unsigned device, unsigned index, unsigned id) {
@@ -66,7 +76,7 @@ public:
             p.analogRightX = 0;
             p.analogRightY = 0;
         }
-        mSampledInputs = mPendingInputs;
+        mReleasedSincePoll.fill(0);
     }
 
 private:
@@ -74,6 +84,7 @@ private:
     std::mutex mMutex;
     std::array<PlayerInputSnapshot, 4> mPendingInputs;
     std::array<PlayerInputSnapshot, 4> mSampledInputs;
+    std::array<uint16_t, 4> mReleasedSincePoll{};
 };
 
 #endif

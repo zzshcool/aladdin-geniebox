@@ -867,6 +867,7 @@ fun SettingsScreen(
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(AppLanguage.text(R.string.ui_about_aladdin_geniebox), fontSize = 18.sp, fontWeight = FontWeight.Bold, color = AladdinGold)
+                        AppUpdateCheck(manual = true)
                         Text(AppLanguage.text(R.string.ui_project_license_gnu_general_public_license_v3_0), fontSize = 13.sp, color = TextPrimary)
                         Text(AppLanguage.text(R.string.ui_emulator_cores_fceumm_gpl_2_0_gambatte_gpl), fontSize = 12.sp, color = TextTertiary)
                         Text(AppLanguage.text(R.string.ui_works_offline_with_no_ads_or_telemetry_no), fontSize = 12.sp, color = TextTertiary)

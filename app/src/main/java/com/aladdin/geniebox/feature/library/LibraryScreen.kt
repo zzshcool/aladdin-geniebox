@@ -45,6 +45,8 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
@@ -617,6 +619,12 @@ fun GamePosterCard(
         modifier = Modifier
             .fillMaxWidth()
             .height(cardHeight)
+            .onPreviewKeyEvent { event ->
+                if (isTvCard && event.nativeKeyEvent.keyCode == android.view.KeyEvent.KEYCODE_MENU) {
+                    if (event.nativeKeyEvent.action == android.view.KeyEvent.ACTION_UP) onEdit()
+                    true
+                } else false
+            }
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { state ->
                 if (state.isFocused) {
@@ -676,7 +684,8 @@ fun GamePosterCard(
                 }
             }
 
-            IconButton(onClick = onEdit, modifier = Modifier.align(Alignment.BottomStart).size(if (isTvCard) 36.dp else 48.dp)
+            IconButton(onClick = onEdit, modifier = Modifier.focusProperties { canFocus = !isTvCard }
+                .align(Alignment.BottomStart).size(if (isTvCard) 36.dp else 48.dp)
                 .background(Color.Black.copy(alpha = 0.55f), RoundedCornerShape(4.dp))) {
                 Text("⋯", color = Color.White, fontSize = 24.sp,
                     modifier = Modifier.semantics { contentDescription = AppLanguage.text(R.string.opt_edit_game) })
@@ -685,6 +694,7 @@ fun GamePosterCard(
             IconButton(
                 onClick = onToggleFavorite,
                 modifier = Modifier
+                    .focusProperties { canFocus = !isTvCard }
                     .align(Alignment.BottomEnd)
                     .padding(4.dp)
                     .size(if (isTvCard) 36.dp else 48.dp)

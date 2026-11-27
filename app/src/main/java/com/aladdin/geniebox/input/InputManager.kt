@@ -48,6 +48,7 @@ class InputManager(
         var deviceName: String = "",
         var isConnected: Boolean = false,
         var digitalButtons: Int = 0,
+        var axisButtons: Int = 0,
         var analogLeftX: Short = 0,
         var analogLeftY: Short = 0,
         var analogRightX: Short = 0,
@@ -162,6 +163,23 @@ class InputManager(
 
         // 具備標準 SOURCE_GAMEPAD 的裝置優先於僅有 SOURCE_JOYSTICK 的裝置
         foundDevices.sortByDescending { (it.sources and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD }
+
+        val firstSlot = slots.first()
+        val currentFirst = foundDevices.firstOrNull { it.id == firstSlot.deviceId }
+        val nextFirst = foundDevices.firstOrNull {
+            (it.sources and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD &&
+                settings.preferredPlayer(it.descriptor).let { player -> player == null || player == 1 }
+        }
+        if (currentFirst != null && nextFirst != null &&
+            (currentFirst.sources and InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD &&
+            settings.preferredPlayer(currentFirst.descriptor) == null &&
+            inputMode == InputMode.UI_NAVIGATION
+        ) {
+            releaseAllInputs()
+            val previousSlot = slots.firstOrNull { it.deviceId == nextFirst.id }
+            if (previousSlot != null) previousSlot.deviceId = currentFirst.id
+            firstSlot.deviceId = nextFirst.id
+        }
 
         // 自動分配尚未指派的手把到可用槽位
         for (dev in foundDevices) {
@@ -370,9 +388,7 @@ class InputManager(
         if (hatY < -0.5f || ly < -0.5f) dirButtons = dirButtons or (1 shl RetroPadKey.UP)
         if (hatY > 0.5f || ly > 0.5f) dirButtons = dirButtons or (1 shl RetroPadKey.DOWN)
 
-        val hatMask = (1 shl RetroPadKey.LEFT) or (1 shl RetroPadKey.RIGHT) or
-                      (1 shl RetroPadKey.UP) or (1 shl RetroPadKey.DOWN)
-        slot.digitalButtons = (slot.digitalButtons and hatMask.inv()) or dirButtons
+        slot.axisButtons = dirButtons
 
         flushPlayerInput(playerIdx)
         return true
@@ -387,7 +403,7 @@ class InputManager(
             val s = slots[port]
             nativeEmulator.nativeUpdateInput(
                 port = port,
-                buttons = s.digitalButtons,
+                buttons = s.digitalButtons or s.axisButtons,
                 lx = s.analogLeftX,
                 ly = s.analogLeftY,
                 rx = s.analogRightX,
@@ -400,6 +416,7 @@ class InputManager(
     fun releaseAllInputs() {
         for (s in slots) {
             s.digitalButtons = 0
+            s.axisButtons = 0
             s.analogLeftX = 0
             s.analogLeftY = 0
             s.analogRightX = 0
@@ -419,6 +436,7 @@ class InputManager(
             val wasPlaying = inputMode == InputMode.IN_GAME
             slot.isConnected = false
             slot.digitalButtons = 0
+            slot.axisButtons = 0
             slot.analogLeftX = 0
             slot.analogLeftY = 0
             slot.analogRightX = 0

@@ -46,9 +46,39 @@ sealed class AppDestination {
 class MainActivity : ComponentActivity() {
 
     private val app get() = GenieApplication.instance
-    private var lastUiAxisDirX = 0
-    private var lastUiAxisDirY = 0
-    private var lastUiAxisRepeatTime = 0L
+    private val axisRepeatHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val axisRepeats = mutableMapOf<Int, Pair<Int, Runnable>>()
+
+    private fun stopAxisRepeat(deviceId: Int) {
+        axisRepeats.remove(deviceId)?.second?.let(axisRepeatHandler::removeCallbacks)
+    }
+
+    private fun updateAxisRepeat(event: MotionEvent, keyCode: Int?) {
+        val deviceId = event.deviceId
+        if (keyCode != null && axisRepeats[deviceId]?.first == keyCode) return
+        stopAxisRepeat(deviceId)
+        if (keyCode == null) return
+        val repeat = object : Runnable {
+            private var firstMove = true
+
+            override fun run() {
+                if (app.inputManager.inputMode == InputMode.IN_GAME || InputDevice.getDevice(deviceId) == null) {
+                    stopAxisRepeat(deviceId)
+                    return
+                }
+                val now = SystemClock.uptimeMillis()
+                for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                    dispatchKeyEvent(KeyEvent(now, now, action, keyCode, 0, 0, deviceId, 0, 0, InputDevice.SOURCE_DPAD))
+                }
+                if (axisRepeats[deviceId]?.second === this) {
+                    axisRepeatHandler.postDelayed(this, if (firstMove) 320L else 180L)
+                    firstMove = false
+                }
+            }
+        }
+        axisRepeats[deviceId] = keyCode to repeat
+        repeat.run()
+    }
 
     override fun attachBaseContext(newBase: android.content.Context) {
         super.attachBaseContext(AppLanguage.wrap(newBase))
@@ -108,6 +138,9 @@ class MainActivity : ComponentActivity() {
                     currentDestination == "PLAYER" && activeGameId != null -> AppDestination.Restoring
                     else -> AppDestination.Library
                 }
+                com.aladdin.geniebox.feature.settings.AppUpdateCheck(
+                    showAutomaticPrompt = targetDestination is AppDestination.Library
+                )
                 val entryAlpha = remember { Animatable(1f) }
                 LaunchedEffect(targetDestination) {
                     if (targetDestination is AppDestination.Player || targetDestination is AppDestination.Intro) {
@@ -212,6 +245,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        axisRepeats.keys.toList().forEach(::stopAxisRepeat)
         super.onPause()
         // 切到背景時自動暫停模擬與音訊，釋放手把按鍵 (Finding 10)
         app.emulatorSession.enterBackground()
@@ -254,6 +288,7 @@ class MainActivity : ComponentActivity() {
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         val handled = app.inputManager.handleMotionEvent(event)
         if (handled) {
+            stopAxisRepeat(event.deviceId)
             return true
         }
         // 非遊戲模式 (首頁 / 設定 / 暫停選單)：將公版手把的 AXIS_X / AXIS_Y 轉為 DPAD 焦點移動
@@ -277,31 +312,17 @@ class MainActivity : ComponentActivity() {
                     y > 0.5f -> 1
                     else -> 0
                 }
-                val now = SystemClock.uptimeMillis()
-                val changed = dirX != lastUiAxisDirX || dirY != lastUiAxisDirY
-                val canRepeat = (dirX != 0 || dirY != 0) && (now - lastUiAxisRepeatTime >= 180L)
-                if (changed || canRepeat) {
-                    val keyCode = when {
-                        dirX < 0 -> KeyEvent.KEYCODE_DPAD_LEFT
-                        dirX > 0 -> KeyEvent.KEYCODE_DPAD_RIGHT
-                        dirY < 0 -> KeyEvent.KEYCODE_DPAD_UP
-                        dirY > 0 -> KeyEvent.KEYCODE_DPAD_DOWN
-                        else -> null
-                    }
-                    lastUiAxisDirX = dirX
-                    lastUiAxisDirY = dirY
-                    if (keyCode != null) {
-                        lastUiAxisRepeatTime = now
-                        val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, 0, event.deviceId, 0, 0, event.source)
-                        val up = KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, 0, event.deviceId, 0, 0, event.source)
-                        dispatchKeyEvent(down)
-                        dispatchKeyEvent(up)
-                        return true
-                    }
+                val keyCode = when {
+                    dirX < 0 -> KeyEvent.KEYCODE_DPAD_LEFT
+                    dirX > 0 -> KeyEvent.KEYCODE_DPAD_RIGHT
+                    dirY < 0 -> KeyEvent.KEYCODE_DPAD_UP
+                    dirY > 0 -> KeyEvent.KEYCODE_DPAD_DOWN
+                    else -> null
                 }
+                updateAxisRepeat(event, keyCode)
+                if (keyCode != null) return true
             } else {
-                lastUiAxisDirX = 0
-                lastUiAxisDirY = 0
+                stopAxisRepeat(event.deviceId)
             }
         }
         return super.dispatchGenericMotionEvent(event)

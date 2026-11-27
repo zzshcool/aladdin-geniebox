@@ -69,32 +69,56 @@ fun VirtualGamepadOverlay(
     var heldActions by remember { mutableStateOf(emptySet<Int>()) }
     BoxWithConstraints(modifier.fillMaxSize().safeDrawingPadding().pointerInput(editing, platform) {
         if (editing) return@pointerInput
-        val fingers = mutableMapOf<PointerId, Set<Int>>()
+        val fingers = mutableMapOf<PointerId, Int>()
+        val slidingKeys = mutableMapOf<PointerId, Int>()
+        fun actionAt(point: Offset): Int? = currentRegions.entries
+            .filter { (_, region) -> (point - region.first).getDistance() <= region.second }
+            .minByOrNull { (_, region) -> (point - region.first).getDistanceSquared() }
+            ?.key
         fun update(keys: Set<Int>) {
             (heldActions - keys).forEach { currentAdapter.sendButton(1, it, false) }
-            (keys - heldActions).forEach { currentHaptic(); currentAdapter.sendButton(1, it, true) }
+            val newlyPressed = keys - heldActions
+            newlyPressed.forEach { currentAdapter.sendButton(1, it, true) }
             heldActions = keys
+            if (newlyPressed.isNotEmpty()) currentHaptic()
         }
         try {
             awaitPointerEventScope {
                 while (true) {
                     val event = awaitPointerEvent()
-                    val keys = mutableSetOf<Int>()
+                    val previouslySliding = slidingKeys.values.toSet()
+                    val directPresses = mutableSetOf<Int>()
                     event.changes.forEach { change ->
-                        val point = change.position / density.density
-                        val touched = currentRegions.filterValues { (center, radius) ->
-                            (point - center).getDistance() <= radius
-                        }.keys
-                        if (change.pressed && !change.previousPressed && touched.isNotEmpty()) {
-                            fingers[change.id] = touched.toSet()
+                        if (change.pressed && (!change.previousPressed ||
+                                (change.id in fingers && change.position != change.previousPosition))) {
+                            val point = change.position / density.density
+                            val nearestKey = actionAt(point)
+                            if (!change.previousPressed) {
+                                if (nearestKey != null) {
+                                    fingers[change.id] = nearestKey
+                                    directPresses += nearestKey
+                                }
+                            } else {
+                                if (nearestKey == null || nearestKey == fingers[change.id]) {
+                                    slidingKeys.remove(change.id)
+                                } else if (nearestKey != actionAt(change.previousPosition / density.density)) {
+                                    slidingKeys[change.id] = nearestKey
+                                }
+                            }
                         }
                         if (change.id in fingers) {
-                            if (change.pressed) { keys += fingers[change.id].orEmpty(); keys += touched }
-                            else fingers.remove(change.id)
+                            if (!change.pressed) {
+                                fingers.remove(change.id)
+                                slidingKeys.remove(change.id)
+                            }
                             change.consume()
                         }
                     }
-                    update(keys)
+                    // A direct press takes ownership from any finger that slid onto this key.
+                    slidingKeys.values.removeAll(fingers.values.toSet())
+                    val takenOver = directPresses intersect previouslySliding intersect heldActions
+                    if (takenOver.isNotEmpty()) update(heldActions - takenOver)
+                    update(fingers.values.toSet() + slidingKeys.values)
                 }
             }
         } finally { update(emptySet()) }

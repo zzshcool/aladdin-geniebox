@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="update_check">檢查更新</string>
+    <string name="update_checking">檢查中…</string>
+    <string name="update_current">已是最新版</string>
+    <string name="update_unavailable">暫時無法檢查更新</string>
+    <string name="update_available">APKPure 已有新版 %1$s</string>
+    <string name="update_open_store">前往 APKPure</string>
+    <string name="update_close">關閉</string>
+</resources>
