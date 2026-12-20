@@ -44,6 +44,7 @@ import com.aladdin.geniebox.app.GenieApplication
 import com.aladdin.geniebox.domain.model.EmulationSessionState
 import com.aladdin.geniebox.domain.model.Game
 import com.aladdin.geniebox.domain.model.PlatformType
+import com.aladdin.geniebox.data.repository.SaveRepository
 import com.aladdin.geniebox.data.repository.SettingsRepository
 import com.aladdin.geniebox.ui.component.FocusableButton
 import com.aladdin.geniebox.ui.component.VirtualGamepadOverlay
@@ -68,7 +69,7 @@ fun PlayerScreen(
     var gameSurface by remember { mutableStateOf<SurfaceView?>(null) }
     val core = app.coreRegistry.cores[game.platform]
     val availableSaves by remember(game.id) { app.saveRepository.getAvailableSavesForGame(game.id) }.collectAsState(initial = emptyList())
-    val compatibleSaves = availableSaves.filter { it.coreId == core?.coreId && it.coreVersion == core?.version && it.formatVersion == 1 }
+    val compatibleSaves = availableSaves.filter { SaveRepository.isCompatible(it, core) }
     val playbackSpeed by app.emulatorSession.playbackSpeed.collectAsState()
     val muteFastForward by app.emulatorSession.muteFastForward.collectAsState()
     val nesReduceSlowdown by app.emulatorSession.nesReduceSlowdown.collectAsState()
@@ -226,8 +227,7 @@ fun PlayerScreen(
         app.emulatorSession.setPlaybackSpeed(app.settingsRepository.gameSpeed(game.id).first())
         app.emulatorSession.setMuteFastForward(app.settingsRepository.muteFastForward.first())
         val resumeSave = app.saveRepository.getAvailableSavesForGame(game.id).first().firstOrNull {
-            it.slotIndex == 0 && it.coreId == core?.coreId && it.coreVersion == core?.version &&
-                it.formatVersion == 1
+            SaveRepository.isCompatible(it, core, slotIndex = 0)
         }
         if (resumeDirectly && resumeSave != null) {
             app.emulatorSession.startGame(game, autoLoadResumeState = true)

@@ -421,14 +421,62 @@ class EmulatorSession(
         // 10. 記錄最近遊玩
         gameRepository.recordGamePlay(game.id, desc.coreId)
 
-        // 11. 正確的啟動順序：先設定狀態標記，再啟動非同步迴圈工作
+        // 11. 正確的啟動順序：先設定狀態標記，再啟動音訊與模擬迴圈；任一步驟失敗時完整回復資源
         isRunning = true
         isPaused = !isForeground
-        startAudioStream()
-        startEmulationLoop(game)
+        try {
+            startAudioStream()
+            startEmulationLoop(game)
+        } catch (e: CancellationException) {
+            withContext(NonCancellable) { releaseRuntimeResources() }
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start audio or emulation loop", e)
+            releaseRuntimeResources()
+            _sessionState.value = EmulationSessionState.Failed(
+                reason = FailureReason.UNKNOWN,
+                message = AppLanguage.text(R.string.ux_action_failed, e.localizedMessage ?: "")
+            )
+            return@withLock
+        }
 
         _sessionState.value = if (isPaused) EmulationSessionState.Paused(game)
             else EmulationSessionState.Running(game = game)
+    }
+
+    private suspend fun releaseRuntimeResources() {
+        isRunning = false
+        isPaused = false
+
+        emulationJob?.cancelAndJoin()
+        emulationJob = null
+
+        audioJob?.cancelAndJoin()
+        audioJob = null
+
+        val track = audioTrack
+        audioTrack = null
+        if (track != null) {
+            try {
+                track.stop()
+            } catch (e: Exception) {
+                Log.e(TAG, "AudioTrack stop error", e)
+            } finally {
+                try {
+                    track.release()
+                } catch (e: Exception) {
+                    Log.e(TAG, "AudioTrack release error", e)
+                }
+            }
+        }
+
+        withContext(emulationDispatcher) {
+            clearRewind()
+            nativeEmulator.nativeUnloadGame()
+            nativeEmulator.nativeUnloadCore()
+        }
+
+        currentGame = null
     }
 
     private fun configureMultitapPorts(platform: PlatformType) {
@@ -756,31 +804,8 @@ class EmulatorSession(
         } else StopSessionResult(success = true, sramSaved = false, stateSaved = false)
         if (!saved.success) return saved
 
-        // 停止背景協程
-        isRunning = false
-        isPaused = false
-
-        emulationJob?.cancelAndJoin()
-        emulationJob = null
-
-        audioJob?.cancelAndJoin()
-        audioJob = null
-
-        try {
-            audioTrack?.stop()
-            audioTrack?.release()
-        } catch (e: Exception) {
-            Log.e(TAG, "AudioTrack release error", e)
-        }
-        audioTrack = null
-
-        withContext(emulationDispatcher) {
-            clearRewind()
-            nativeEmulator.nativeUnloadGame()
-            nativeEmulator.nativeUnloadCore()
-        }
-
-        currentGame = null
+        // 停止背景協程與釋放原生資源
+        releaseRuntimeResources()
         _checkpointError.value = null
         _sessionState.value = EmulationSessionState.Idle
         return saved

@@ -22,6 +22,7 @@ import javax.net.ssl.HttpsURLConnection
 
 private const val STORE_URL = "https://apkpure.com/p/com.aladdin.geniebox"
 private const val CHECK_INTERVAL_MS = 86_400_000L
+private const val RETRY_INTERVAL_MS = 3_600_000L
 private val checkLock = Mutex()
 private val versionPattern = Regex("""\d{1,9}(?:\.\d{1,9}){1,5}""")
 private val latestHeading = Regex("""<h2\b[^>]*>\s*(?:What(?:'|&#39;|&apos;|&#x27;)s New in the )?Latest Version\s+(${versionPattern.pattern})\s*</h2>""", RegexOption.IGNORE_CASE)
@@ -76,14 +77,25 @@ internal fun AppUpdateCheck(manual: Boolean = false, showAutomaticPrompt: Boolea
                 checkLock.withLock {
                     val prefs = context.getSharedPreferences("app_update", Context.MODE_PRIVATE)
                     val now = System.currentTimeMillis()
-                    if (!manual && now - prefs.getLong("last_attempt", 0L) in 0L until CHECK_INTERVAL_MS) {
+                    if (!manual && (
+                            now - prefs.getLong("last_success", 0L) in 0L until CHECK_INTERVAL_MS ||
+                                now - prefs.getLong("last_failure", 0L) in 0L until RETRY_INTERVAL_MS
+                            )
+                    ) {
                         return@withLock null
                     }
-                    prefs.edit().putLong("last_attempt", now).apply()
-                    val remote = fetchLatestVersion()
-                    @Suppress("DEPRECATION")
-                    val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
-                    if (isNewer(remote, installed)) remote else null
+                    try {
+                        val remote = fetchLatestVersion()
+                        prefs.edit().putLong("last_success", now).remove("last_failure").apply()
+                        @Suppress("DEPRECATION")
+                        val installed = context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
+                        if (isNewer(remote, installed)) remote else null
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        prefs.edit().putLong("last_failure", now).apply()
+                        throw e
+                    }
                 }
             }
             if (result != null) latest = result

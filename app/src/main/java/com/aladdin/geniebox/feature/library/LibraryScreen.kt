@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.aladdin.geniebox.app.GenieApplication
+import com.aladdin.geniebox.data.repository.SaveRepository
 import com.aladdin.geniebox.domain.model.Game
 import com.aladdin.geniebox.domain.model.PlatformType
 import com.aladdin.geniebox.ui.component.FocusableButton
@@ -175,11 +176,19 @@ fun LibraryScreen(
             ?: kotlinx.coroutines.flow.flowOf(emptyList())
     }.collectAsState(initial = emptyList())
     val continueCore = continueGame?.let { app.coreRegistry.cores[it.platform] }
-    val continueSave = continueSaves.firstOrNull { it.slotIndex == 0 && it.coreId == continueCore?.coreId &&
-        it.coreVersion == continueCore?.version && it.formatVersion == 1 }
-    LaunchedEffect(isTvDevice, displayedGames.map { it.id }) {
-    val restoreGameId = focusedGameId?.takeIf { id -> displayedGames.any { it.id == id } } ?: displayedGames.firstOrNull()?.id
-        if (isTvDevice && restoreGameId != null) {
+    val continueSave = continueSaves.firstOrNull { SaveRepository.isCompatible(it, continueCore, slotIndex = 0) }
+    var actionMenuGame by remember { mutableStateOf<Game?>(null) }
+    var pendingFocusRestoreId by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(pendingFocusRestoreId) {
+        val id = pendingFocusRestoreId ?: return@LaunchedEffect
+        withFrameNanos { }
+        runCatching { cardFocusRequesters[id]?.requestFocus() }
+        pendingFocusRestoreId = null
+    }
+    LaunchedEffect(isTvDevice, displayedGames.map { it.id }, isSearchActive, searchQuery) {
+        if (!isTvDevice || isSearchActive || searchQuery.isNotEmpty()) return@LaunchedEffect
+        val restoreGameId = focusedGameId?.takeIf { id -> displayedGames.any { it.id == id } } ?: displayedGames.firstOrNull()?.id
+        if (restoreGameId != null) {
             val index = displayedGames.indexOfFirst { it.id == restoreGameId }
             if (index >= 0) {
                 if (gridState.layoutInfo.visibleItemsInfo.none { it.key == restoreGameId }) {
@@ -202,8 +211,23 @@ fun LibraryScreen(
             editCover = uri.toString()
         } catch (e: Exception) { editError = AppLanguage.text(R.string.ux_action_failed, e.localizedMessage ?: "") }
     }
+    val openEditDialog: (Game) -> Unit = { game ->
+        editGameId = game.id
+        editTitle = game.title
+        editCover = game.coverUri
+        editError = null
+    }
+    val toggleFavorite: (Game) -> Unit = { game ->
+        coroutineScope.launch {
+            app.gameRepository.toggleFavorite(game.id, game.isFavorite)
+        }
+    }
     editGameId?.let { id ->
-        AlertDialog(onDismissRequest = { editGameId = null },
+        val closeEdit = {
+            editGameId = null
+            if (isTvDevice) pendingFocusRestoreId = id
+        }
+        AlertDialog(onDismissRequest = closeEdit,
             title = { Text(AppLanguage.text(R.string.opt_edit_game)) },
             text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(value = editTitle, onValueChange = { editTitle = it }, singleLine = true,
@@ -211,41 +235,77 @@ fun LibraryScreen(
                 editCover?.let { AsyncImage(model = it, contentDescription = null, modifier = Modifier.height(100.dp)) }
                 TextButton(onClick = { coverPicker.launch(arrayOf("image/*")) }) { Text(AppLanguage.text(R.string.opt_choose_cover)) }
                 TextButton(onClick = { coroutineScope.launch {
-                    app.settingsRepository.setGamePresentation(id, null, null); editGameId = null
+                    app.settingsRepository.setGamePresentation(id, null, null); closeEdit()
                 } }) { Text(AppLanguage.text(R.string.opt_reset_game)) }
                 editError?.let { Text(it, color = AccentRed) }
             } },
             confirmButton = { TextButton(enabled = editTitle.isNotBlank(), onClick = { coroutineScope.launch {
-                app.settingsRepository.setGamePresentation(id, editTitle.trim(), editCover); editGameId = null
+                app.settingsRepository.setGamePresentation(id, editTitle.trim(), editCover); closeEdit()
             } }) { Text(AppLanguage.text(R.string.polish_save_short)) } },
-            dismissButton = { TextButton(onClick = { editGameId = null }) { Text(AppLanguage.text(R.string.ux_cancel)) } })
+            dismissButton = { TextButton(onClick = closeEdit) { Text(AppLanguage.text(R.string.ux_cancel)) } })
+    }
+    actionMenuGame?.let { game ->
+        val closeMenu = {
+            actionMenuGame = null
+            if (isTvDevice) pendingFocusRestoreId = game.id
+        }
+        AlertDialog(
+            onDismissRequest = closeMenu,
+            title = { Text(game.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FocusableButton(
+                        text = AppLanguage.text(R.string.tv_action_play),
+                        modifier = Modifier.fillMaxWidth(),
+                        isPrimary = true,
+                        onClick = {
+                            actionMenuGame = null
+                            if (game.isAvailable) onGameSelect(game) else offlineGame = game
+                        }
+                    )
+                    FocusableButton(
+                        text = AppLanguage.text(if (game.isFavorite) R.string.ux_remove_favorite else R.string.ux_add_favorite, game.title),
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            toggleFavorite(game)
+                            closeMenu()
+                        }
+                    )
+                    FocusableButton(
+                        text = AppLanguage.text(R.string.opt_edit_game),
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = {
+                            actionMenuGame = null
+                            openEditDialog(game)
+                        }
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = closeMenu) { Text(AppLanguage.text(R.string.ux_cancel)) }
+            }
+        )
     }
     val currentDisplayedGames by rememberUpdatedState(displayedGames)
     val searchFocusRequester = remember { FocusRequester() }
+    val openSearch: () -> Unit = {
+        isSearchActive = true
+        coroutineScope.launch {
+            withFrameNanos { }
+            runCatching { searchFocusRequester.requestFocus() }
+        }
+    }
 
     // 註冊 TV 實體手把快捷鍵 (Finding 11, R2-15)
     DisposableEffect(Unit) {
         app.inputManager.uiShortcutListener = object : com.aladdin.geniebox.input.UiShortcutListener {
             override fun onToggleFavorite() {
-                val targetGame = currentDisplayedGames.find { it.id == focusedGameId }
-                    ?: currentDisplayedGames.firstOrNull()
-                if (targetGame != null) {
-                    coroutineScope.launch {
-                        app.gameRepository.toggleFavorite(targetGame.id, targetGame.isFavorite)
-                    }
-                }
+                val targetGame = currentDisplayedGames.find { it.id == focusedGameId } ?: return
+                toggleFavorite(targetGame)
             }
 
             override fun onFocusSearch() {
-                isSearchActive = true
-                coroutineScope.launch {
-                    withFrameNanos { }
-                    try {
-                        searchFocusRequester.requestFocus()
-                    } catch (e: Exception) {
-                        // ignore
-                    }
-                }
+                openSearch()
             }
 
             override fun onPreviousCategory() {
@@ -320,10 +380,7 @@ fun LibraryScreen(
                             }) + " · " + displayedGames.size,
                                 modifier = Modifier.weight(1f), fontSize = 20.sp, fontWeight = FontWeight.Bold,
                                 color = TextPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            IconButton(onClick = {
-                                isSearchActive = true
-                                coroutineScope.launch { withFrameNanos { }; runCatching { searchFocusRequester.requestFocus() } }
-                            }) {
+                            IconButton(onClick = openSearch) {
                                 Icon(Icons.Default.Search, contentDescription = AppLanguage.text(R.string.ui_search_games), tint = TextSecondary)
                             }
                         }
@@ -419,7 +476,8 @@ fun LibraryScreen(
             if (isTvDevice) {
                 Surface(color = CardDark) {
                     Text(
-                        text = AppLanguage.text(R.string.ui_a_play_y_favorite_l_r_change_platform),
+                        text = AppLanguage.text(R.string.ui_a_play_y_favorite_l_r_change_platform) +
+                            "     " + AppLanguage.text(R.string.tv_hold_ok_hint),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 6.dp),
                         fontSize = 13.sp,
                         color = TextSecondary
@@ -566,14 +624,12 @@ fun LibraryScreen(
                                     focusedGameId = game.id
                                     if (game.isAvailable) onGameSelect(game) else offlineGame = game
                                 },
-                                onEdit = {
-                                    editGameId = game.id; editTitle = game.title; editCover = game.coverUri; editError = null
+                                onEdit = { openEditDialog(game) },
+                                onOpenMenu = {
+                                    focusedGameId = game.id
+                                    actionMenuGame = game
                                 },
-                                onToggleFavorite = {
-                                    coroutineScope.launch {
-                                        app.gameRepository.toggleFavorite(game.id, game.isFavorite)
-                                    }
-                                },
+                                onToggleFavorite = { toggleFavorite(game) },
                                 onFocused = {
                                     focusedGameId = game.id
                                 }
@@ -609,21 +665,56 @@ fun GamePosterCard(
     onPlay: () -> Unit,
     onToggleFavorite: () -> Unit,
     onEdit: () -> Unit = {},
+    onOpenMenu: () -> Unit = onEdit,
     onFocused: () -> Unit = {},
     cardHeight: Dp = 260.dp,
     focusRequester: FocusRequester? = null
 ) {
     val isTvCard = focusRequester != null
     var coverReady by remember(game.coverUri) { mutableStateOf(false) }
+    var longPressHandled by remember { mutableStateOf(false) }
     TvCard(
         modifier = Modifier
             .fillMaxWidth()
             .height(cardHeight)
             .onPreviewKeyEvent { event ->
-                if (isTvCard && event.nativeKeyEvent.keyCode == android.view.KeyEvent.KEYCODE_MENU) {
-                    if (event.nativeKeyEvent.action == android.view.KeyEvent.ACTION_UP) onEdit()
-                    true
-                } else false
+                if (!isTvCard) return@onPreviewKeyEvent false
+                val native = event.nativeKeyEvent
+                when (native.keyCode) {
+                    android.view.KeyEvent.KEYCODE_MENU -> {
+                        if (native.action == android.view.KeyEvent.ACTION_UP) onEdit()
+                        true
+                    }
+                    android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+                    android.view.KeyEvent.KEYCODE_ENTER,
+                    android.view.KeyEvent.KEYCODE_BUTTON_A,
+                    android.view.KeyEvent.KEYCODE_BUTTON_3 -> {
+                        when (native.action) {
+                            android.view.KeyEvent.ACTION_DOWN -> {
+                                if (native.repeatCount == 0) {
+                                    longPressHandled = false
+                                    false
+                                } else {
+                                    if (!longPressHandled) {
+                                        longPressHandled = true
+                                        onOpenMenu()
+                                    }
+                                    true
+                                }
+                            }
+                            android.view.KeyEvent.ACTION_UP -> {
+                                if (longPressHandled) {
+                                    longPressHandled = false
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            else -> false
+                        }
+                    }
+                    else -> false
+                }
             }
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged { state ->
@@ -631,7 +722,8 @@ fun GamePosterCard(
                     onFocused()
                 }
             },
-        onClick = onPlay
+        onClick = onPlay,
+        onLongClick = if (isTvCard) onOpenMenu else null
     ) { isFocused ->
         Box(
             modifier = Modifier

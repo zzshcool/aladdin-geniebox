@@ -122,4 +122,6 @@
     <string name="tv_local_source">本机文件夹（TV Box）</string>
     <string name="tv_permission_denied">尚未允许文件访问，请开启权限后重试。</string>
     <string name="tv_permission_unavailable">无法打开文件权限设置，请到系统设置的应用权限中开启。</string>
+    <string name="tv_action_play">开始游戏</string>
+    <string name="tv_hold_ok_hint">长按 OK  操作菜单</string>
 </resources>

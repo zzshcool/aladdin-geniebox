@@ -122,4 +122,6 @@
     <string name="tv_local_source">本機資料夾（TV Box）</string>
     <string name="tv_permission_denied">尚未允許檔案存取，請開啟權限後重試。</string>
     <string name="tv_permission_unavailable">無法開啟檔案權限設定，請至系統設定中的應用程式權限開啟。</string>
+    <string name="tv_action_play">開始遊戲</string>
+    <string name="tv_hold_ok_hint">長按 OK  操作選單</string>
 </resources>

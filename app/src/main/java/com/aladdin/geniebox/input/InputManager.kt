@@ -41,19 +41,53 @@ class InputManager(
     private val nativeEmulator: NativeEmulator
 ) : AndroidInputManager.InputDeviceListener, PlayerInputSourceAdapter {
 
+    companion object {
+        const val AXIS_DIRECTION_THRESHOLD = 0.5f
+
+        fun axisToSingleDirection(x: Float, y: Float): Int? = when {
+            x < -AXIS_DIRECTION_THRESHOLD -> KeyEvent.KEYCODE_DPAD_LEFT
+            x > AXIS_DIRECTION_THRESHOLD -> KeyEvent.KEYCODE_DPAD_RIGHT
+            y < -AXIS_DIRECTION_THRESHOLD -> KeyEvent.KEYCODE_DPAD_UP
+            y > AXIS_DIRECTION_THRESHOLD -> KeyEvent.KEYCODE_DPAD_DOWN
+            else -> null
+        }
+
+        fun axesToDirectionButtons(hatX: Float, hatY: Float, stickX: Float, stickY: Float): Int {
+            // 十字鍵 (HAT) 優先於左類比軸，防止兩者反向時同時送出對立方向；放開 HAT 後恢復仍按住的方向
+            val effectiveX = if (abs(hatX) > AXIS_DIRECTION_THRESHOLD) hatX else stickX
+            val effectiveY = if (abs(hatY) > AXIS_DIRECTION_THRESHOLD) hatY else stickY
+            var dirButtons = 0
+            if (effectiveX < -AXIS_DIRECTION_THRESHOLD) dirButtons = dirButtons or (1 shl RetroPadKey.LEFT)
+            else if (effectiveX > AXIS_DIRECTION_THRESHOLD) dirButtons = dirButtons or (1 shl RetroPadKey.RIGHT)
+            if (effectiveY < -AXIS_DIRECTION_THRESHOLD) dirButtons = dirButtons or (1 shl RetroPadKey.UP)
+            else if (effectiveY > AXIS_DIRECTION_THRESHOLD) dirButtons = dirButtons or (1 shl RetroPadKey.DOWN)
+            return dirButtons
+        }
+    }
+
     data class PlayerSlot(
         val playerId: Int, // 1, 2, 3, 4
         var deviceId: Int = -1,
         var descriptor: String = "",
         var deviceName: String = "",
         var isConnected: Boolean = false,
+        var lastUsedGeneric: Boolean = false,
         var digitalButtons: Int = 0,
         var axisButtons: Int = 0,
         var analogLeftX: Short = 0,
         var analogLeftY: Short = 0,
         var analogRightX: Short = 0,
         var analogRightY: Short = 0
-    )
+    ) {
+        fun clearInput() {
+            digitalButtons = 0
+            axisButtons = 0
+            analogLeftX = 0
+            analogLeftY = 0
+            analogRightX = 0
+            analogRightY = 0
+        }
+    }
 
     private val androidInputManager = context.getSystemService(Context.INPUT_SERVICE) as AndroidInputManager
     private val slots = Array(4) { i -> PlayerSlot(playerId = i + 1) }
@@ -98,7 +132,15 @@ class InputManager(
 
     fun mappedButtonName(playerId: Int, retroKey: Int): String {
         val slot = slots.getOrNull(playerId - 1) ?: return "—"
-        val key = keyMap(slot).entries.firstOrNull { it.value == retroKey }?.key ?: return "—"
+        val device = if (slot.deviceId != -1) androidInputManager.getInputDevice(slot.deviceId) else null
+        val preferGeneric = slot.lastUsedGeneric ||
+            (device != null && (device.sources and InputDevice.SOURCE_GAMEPAD) != InputDevice.SOURCE_GAMEPAD)
+        val mapping = keyMap(slot)
+        val preferredGroup = if (preferGeneric) DefaultControllerProfile.GENERIC_BUTTON_KEYS
+            else DefaultControllerProfile.STANDARD_BUTTON_KEYS
+        val key = mapping.entries.firstOrNull { it.key in preferredGroup && it.value == retroKey }?.key
+            ?: mapping.entries.firstOrNull { it.value == retroKey }?.key
+            ?: return "—"
         return KeyEvent.keyCodeToString(key).removePrefix("KEYCODE_")
     }
 
@@ -256,22 +298,28 @@ class InputManager(
             }
         }
         val deviceId = event.deviceId
-        val slot = slots.firstOrNull { it.deviceId == deviceId } ?: slots[0]
-        val playerIdx = slot.playerId - 1
+        val slot = slots.firstOrNull { it.deviceId == deviceId }
+        if (slot != null && event.action == KeyEvent.ACTION_DOWN) {
+            when (event.keyCode) {
+                in DefaultControllerProfile.GENERIC_BUTTON_KEYS -> slot.lastUsedGeneric = true
+                in DefaultControllerProfile.STANDARD_BUTTON_KEYS -> slot.lastUsedGeneric = false
+            }
+        }
         val eventKey = deviceId to event.keyCode
         if (eventKey in shortcutKeys) {
             if (event.action == KeyEvent.ACTION_UP) shortcutKeys.remove(eventKey)
             return true
         }
-        if (inputMode == InputMode.IN_GAME && slot.playerId == 1 && gameShortcutHandler != null) {
-            val selectHeld = slot.digitalButtons and (1 shl RetroPadKey.SELECT) != 0
+        if (inputMode == InputMode.IN_GAME && gameShortcutHandler != null) {
+            val isP1 = slot != null && slot.playerId == 1
+            val selectHeld = isP1 && (slot!!.digitalButtons and (1 shl RetroPadKey.SELECT) != 0)
             val shortcut = when {
                 event.keyCode == KeyEvent.KEYCODE_F5 -> 0
                 event.keyCode == KeyEvent.KEYCODE_F8 -> 1
                 event.keyCode == KeyEvent.KEYCODE_F6 -> 2
-                selectHeld && keyMap(slot)[event.keyCode] == RetroPadKey.R -> 0
-                selectHeld && keyMap(slot)[event.keyCode] == RetroPadKey.L -> 1
-                selectHeld && keyMap(slot)[event.keyCode] == RetroPadKey.L2 -> 2
+                selectHeld && keyMap(slot!!)[event.keyCode] == RetroPadKey.R -> 0
+                selectHeld && keyMap(slot!!)[event.keyCode] == RetroPadKey.L -> 1
+                selectHeld && keyMap(slot!!)[event.keyCode] == RetroPadKey.L2 -> 2
                 else -> null
             }
             if (shortcut != null && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
@@ -284,12 +332,19 @@ class InputManager(
 
         if (mappingPlayerId != null && KeyEvent.isGamepadButton(event.keyCode)) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
-                slot.playerId == mappingPlayerId && slot.deviceId == deviceId && slot.isConnected) {
+                slot != null && slot.playerId == mappingPlayerId && slot.deviceId == deviceId && slot.isConnected) {
                 val target = mappingRetroKey ?: return true
                 val mapping = keyMap(slot).toMutableMap()
-                val previousKey = mapping.entries.firstOrNull { it.value == target }?.key
+                val group = DefaultControllerProfile.keyGroupFor(event.keyCode)
+                val previousKey = mapping.entries.firstOrNull {
+                    (group == null || it.key in group) && it.value == target
+                }?.key
                 val previousTarget = mapping[event.keyCode]
-                mapping.entries.removeAll { it.value == target }
+                if (group != null) {
+                    mapping.entries.removeAll { it.key in group && it.value == target }
+                } else {
+                    mapping.entries.removeAll { it.value == target }
+                }
                 mapping[event.keyCode] = target
                 if (previousKey != null && previousKey != event.keyCode && previousTarget != null) {
                     mapping[previousKey] = previousTarget
@@ -311,7 +366,10 @@ class InputManager(
         when (inputMode) {
             InputMode.UI_NAVIGATION -> {
                 // TV 首頁/設定導航模式：處理 UI 快捷鍵 (Y 收藏, X 搜尋, L1/R1 切換分頁)
-                if (event.action == KeyEvent.ACTION_DOWN) {
+                val isFromController = slot != null ||
+                    (event.source and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
+                    (event.source and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                if (isFromController && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                     when (event.keyCode) {
                         KeyEvent.KEYCODE_BUTTON_Y, KeyEvent.KEYCODE_BUTTON_1 -> {
                             uiShortcutListener?.onToggleFavorite()
@@ -335,14 +393,16 @@ class InputManager(
                 return false
             }
             InputMode.PAUSE_MENU -> {
-                // 暫停選單模式：僅允許 P1 控制 UI (回傳 false)，其餘玩家事件全面阻斷 (回傳 true)
-                if (slot.playerId == 1) {
+                // 暫停選單模式：僅允許 P1 與未指派之遙控器/鍵盤控制 UI (回傳 false)，其餘玩家事件阻斷
+                if (slot == null || slot.playerId == 1) {
                     return false
                 }
                 return true
             }
             InputMode.IN_GAME -> {
-                // 遊戲運行中模式：將事件映射為 RetroPad 狀態傳送給原生模擬核心
+                // 遊戲運行中模式：僅接收已分配玩家槽位的手把事件，避免飛鼠/未分配裝置誤控 1P
+                if (slot == null) return false
+                val playerIdx = slot.playerId - 1
                 val retroKey = keyMap(slot)[event.keyCode] ?: return false
                 val isDown = (event.action == KeyEvent.ACTION_DOWN)
 
@@ -363,9 +423,14 @@ class InputManager(
             // 非遊戲中模式，讓類比軸向事件交由系統轉換為焦點滾動
             return false
         }
+        if (event.action != MotionEvent.ACTION_MOVE ||
+            (event.source and InputDevice.SOURCE_JOYSTICK) != InputDevice.SOURCE_JOYSTICK
+        ) {
+            return false
+        }
 
         val deviceId = event.deviceId
-        val slot = slots.firstOrNull { it.deviceId == deviceId } ?: slots[0]
+        val slot = slots.firstOrNull { it.deviceId == deviceId } ?: return false
         val playerIdx = slot.playerId - 1
 
         val lx = filterDeadzone(event.getAxisValue(MotionEvent.AXIS_X))
@@ -381,14 +446,7 @@ class InputManager(
         val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
         val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
 
-        // 同時支援 HAT 十字鍵與左類比軸 (部分公版 USB/2.4G 手把按方向鍵會送出 AXIS_X/Y 而非 HAT)
-        var dirButtons = 0
-        if (hatX < -0.5f || lx < -0.5f) dirButtons = dirButtons or (1 shl RetroPadKey.LEFT)
-        if (hatX > 0.5f || lx > 0.5f) dirButtons = dirButtons or (1 shl RetroPadKey.RIGHT)
-        if (hatY < -0.5f || ly < -0.5f) dirButtons = dirButtons or (1 shl RetroPadKey.UP)
-        if (hatY > 0.5f || ly > 0.5f) dirButtons = dirButtons or (1 shl RetroPadKey.DOWN)
-
-        slot.axisButtons = dirButtons
+        slot.axisButtons = axesToDirectionButtons(hatX, hatY, lx, ly)
 
         flushPlayerInput(playerIdx)
         return true
@@ -415,12 +473,7 @@ class InputManager(
 
     fun releaseAllInputs() {
         for (s in slots) {
-            s.digitalButtons = 0
-            s.axisButtons = 0
-            s.analogLeftX = 0
-            s.analogLeftY = 0
-            s.analogRightX = 0
-            s.analogRightY = 0
+            s.clearInput()
         }
         nativeEmulator.nativeReleaseAllInputs()
     }
@@ -435,12 +488,8 @@ class InputManager(
         if (slot != null) {
             val wasPlaying = inputMode == InputMode.IN_GAME
             slot.isConnected = false
-            slot.digitalButtons = 0
-            slot.axisButtons = 0
-            slot.analogLeftX = 0
-            slot.analogLeftY = 0
-            slot.analogRightX = 0
-            slot.analogRightY = 0
+            slot.lastUsedGeneric = false
+            slot.clearInput()
             flushPlayerInput(slot.playerId - 1)
             if (wasPlaying) _disconnections.tryEmit(slot.playerId)
         }

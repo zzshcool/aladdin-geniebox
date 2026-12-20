@@ -1,5 +1,6 @@
 package com.aladdin.geniebox.app
 
+import android.annotation.SuppressLint
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -30,6 +31,7 @@ import com.aladdin.geniebox.feature.library.LibraryScreen
 import com.aladdin.geniebox.feature.player.PlayerScreen
 import com.aladdin.geniebox.feature.settings.SettingsScreen
 import com.aladdin.geniebox.feature.setup.SetupScreen
+import com.aladdin.geniebox.input.InputManager
 import com.aladdin.geniebox.input.InputMode
 import com.aladdin.geniebox.ui.theme.AladdinGenieBoxTheme
 import com.aladdin.geniebox.ui.component.BrandIntro
@@ -45,12 +47,21 @@ sealed class AppDestination {
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        private const val AXIS_REPEAT_INITIAL_DELAY_MS = 320L
+        private const val AXIS_REPEAT_INTERVAL_MS = 180L
+    }
+
     private val app get() = GenieApplication.instance
     private val axisRepeatHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val axisRepeats = mutableMapOf<Int, Pair<Int, Runnable>>()
 
     private fun stopAxisRepeat(deviceId: Int) {
         axisRepeats.remove(deviceId)?.second?.let(axisRepeatHandler::removeCallbacks)
+    }
+
+    private fun stopAllAxisRepeats() {
+        axisRepeats.keys.toList().forEach(::stopAxisRepeat)
     }
 
     private fun updateAxisRepeat(event: MotionEvent, keyCode: Int?) {
@@ -71,7 +82,10 @@ class MainActivity : ComponentActivity() {
                     dispatchKeyEvent(KeyEvent(now, now, action, keyCode, 0, 0, deviceId, 0, 0, InputDevice.SOURCE_DPAD))
                 }
                 if (axisRepeats[deviceId]?.second === this) {
-                    axisRepeatHandler.postDelayed(this, if (firstMove) 320L else 180L)
+                    axisRepeatHandler.postDelayed(
+                        this,
+                        if (firstMove) AXIS_REPEAT_INITIAL_DELAY_MS else AXIS_REPEAT_INTERVAL_MS
+                    )
                     firstMove = false
                 }
             }
@@ -245,7 +259,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        axisRepeats.keys.toList().forEach(::stopAxisRepeat)
+        stopAllAxisRepeats()
         super.onPause()
         // 切到背景時自動暫停模擬與音訊，釋放手把按鍵 (Finding 10)
         app.emulatorSession.enterBackground()
@@ -257,10 +271,13 @@ class MainActivity : ComponentActivity() {
         if (hasFocus) {
             hideSystemUi()
         } else {
+            stopAllAxisRepeats()
             app.inputManager.releaseAllInputs()
         }
     }
 
+    // androidx.core.app.ComponentActivity 將 dispatchKeyEvent 標記為 LIBRARY_GROUP_PREFIX，攔截手把全域按鍵仍需覆寫並轉送
+    @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val handled = app.inputManager.handleKeyEvent(event)
         if (handled) {
@@ -299,26 +316,12 @@ class MainActivity : ComponentActivity() {
             val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
             val hatY = event.getAxisValue(MotionEvent.AXIS_HAT_Y)
             // 若手把已送出標準 HAT 軸則交由系統原本處理，避免重複觸發
-            if (abs(hatX) < 0.5f && abs(hatY) < 0.5f) {
+            if (abs(hatX) < InputManager.AXIS_DIRECTION_THRESHOLD &&
+                abs(hatY) < InputManager.AXIS_DIRECTION_THRESHOLD
+            ) {
                 val x = event.getAxisValue(MotionEvent.AXIS_X)
                 val y = event.getAxisValue(MotionEvent.AXIS_Y)
-                val dirX = when {
-                    x < -0.5f -> -1
-                    x > 0.5f -> 1
-                    else -> 0
-                }
-                val dirY = when {
-                    y < -0.5f -> -1
-                    y > 0.5f -> 1
-                    else -> 0
-                }
-                val keyCode = when {
-                    dirX < 0 -> KeyEvent.KEYCODE_DPAD_LEFT
-                    dirX > 0 -> KeyEvent.KEYCODE_DPAD_RIGHT
-                    dirY < 0 -> KeyEvent.KEYCODE_DPAD_UP
-                    dirY > 0 -> KeyEvent.KEYCODE_DPAD_DOWN
-                    else -> null
-                }
+                val keyCode = InputManager.axisToSingleDirection(x, y)
                 updateAxisRepeat(event, keyCode)
                 if (keyCode != null) return true
             } else {

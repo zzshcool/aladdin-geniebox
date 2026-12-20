@@ -2,6 +2,7 @@ package com.aladdin.geniebox.data.repository
 
 import android.content.Context
 import com.aladdin.geniebox.domain.model.PlatformType
+import com.aladdin.geniebox.input.DefaultControllerProfile
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -26,6 +27,13 @@ class SettingsRepository(private val context: Context) {
         private val KEY_VISIBLE_GAMEPAD_DEFAULT_INITIALIZED = booleanPreferencesKey("virtual_gamepad_visible_default_initialized")
         val KEY_DEVICE_UI_MODE = intPreferencesKey("device_ui_mode") // 0: Auto Detect, 1: Mobile Mode, 2: TV Mode
         val KEY_THEME_MODE = intPreferencesKey("theme_mode") // 0: System, 1: Light, 2: Dark
+
+        fun isTvDevice(context: Context): Boolean {
+            val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? android.app.UiModeManager
+            val isTelevision = uiModeManager?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION
+            val hasLeanback = context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
+            return isTelevision || hasLeanback
+        }
     }
 
     val aspectRatioMode: Flow<Int> = context.dataStore.data.map { it[KEY_ASPECT_RATIO_MODE] ?: 0 }
@@ -63,26 +71,65 @@ class SettingsRepository(private val context: Context) {
     }
 
     private fun controllerMappingKey(descriptor: String, playerId: Int) = "${playerId}_$descriptor"
+    private fun controllerMappingVersionKey(mappingKey: String) = "mapping_version_$mappingKey"
 
     fun controllerMapping(descriptor: String, playerId: Int): Map<Int, Int> {
-        val value = context.getSharedPreferences("controller_mappings", Context.MODE_PRIVATE)
-            .let { it.getString(controllerMappingKey(descriptor, playerId), null)
-                ?: it.getString("device_$descriptor", null) } ?: return emptyMap()
+        val prefs = context.getSharedPreferences("controller_mappings", Context.MODE_PRIVATE)
+        val slotKey = controllerMappingKey(descriptor, playerId)
+        val deviceKey = "device_$descriptor"
+        val sourceKey = when {
+            prefs.contains(slotKey) -> slotKey
+            prefs.contains(deviceKey) -> deviceKey
+            else -> return emptyMap()
+        }
+        val value = prefs.getString(sourceKey, null) ?: return emptyMap()
         val json = org.json.JSONObject(value)
-        return json.keys().asSequence().associate { it.toInt() to json.getInt(it) }
+        val mapping = json.keys().asSequence().associate { it.toInt() to json.getInt(it) }.toMutableMap()
+        if (mapping.isEmpty()) return emptyMap()
+
+        val versionKey = controllerMappingVersionKey(sourceKey)
+        if (prefs.getInt(versionKey, 1) < DefaultControllerProfile.MAPPING_SCHEMA_VERSION) {
+            // 舊版自訂對應缺少新版公版數字鍵，僅補齊尚未指定的鍵，保留已自訂對應
+            var changed = false
+            DefaultControllerProfile.GENERIC_KEY_MAP.forEach { (key, target) ->
+                if (!mapping.containsKey(key)) {
+                    mapping[key] = target
+                    changed = true
+                }
+            }
+            val editor = prefs.edit()
+            if (changed) {
+                val migrated = org.json.JSONObject()
+                mapping.forEach { (key, target) -> migrated.put(key.toString(), target) }
+                editor.putString(sourceKey, migrated.toString())
+            }
+            editor.putInt(versionKey, DefaultControllerProfile.MAPPING_SCHEMA_VERSION).apply()
+        }
+        return mapping
     }
 
     fun setControllerMapping(descriptor: String, playerId: Int, mapping: Map<Int, Int>) {
         val json = org.json.JSONObject()
         mapping.forEach { (key, value) -> json.put(key.toString(), value) }
+        val slotKey = controllerMappingKey(descriptor, playerId)
+        val deviceKey = "device_$descriptor"
         context.getSharedPreferences("controller_mappings", Context.MODE_PRIVATE).edit()
-            .putString(controllerMappingKey(descriptor, playerId), json.toString())
-            .putString("device_$descriptor", json.toString()).apply()
+            .putString(slotKey, json.toString())
+            .putString(deviceKey, json.toString())
+            .putInt(controllerMappingVersionKey(slotKey), DefaultControllerProfile.MAPPING_SCHEMA_VERSION)
+            .putInt(controllerMappingVersionKey(deviceKey), DefaultControllerProfile.MAPPING_SCHEMA_VERSION)
+            .apply()
     }
 
     fun resetControllerMapping(descriptor: String, playerId: Int) {
+        val slotKey = controllerMappingKey(descriptor, playerId)
+        val deviceKey = "device_$descriptor"
         context.getSharedPreferences("controller_mappings", Context.MODE_PRIVATE).edit()
-            .remove(controllerMappingKey(descriptor, playerId)).remove("device_$descriptor").apply()
+            .remove(slotKey)
+            .remove(deviceKey)
+            .remove(controllerMappingVersionKey(slotKey))
+            .remove(controllerMappingVersionKey(deviceKey))
+            .apply()
     }
     val virtualGamepadMode: Flow<Int> = context.dataStore.data.map { values ->
         val mode = values[KEY_VIRTUAL_GAMEPAD_MODE] ?: 1
@@ -298,10 +345,5 @@ class SettingsRepository(private val context: Context) {
         context.getSharedPreferences("library_navigation", Context.MODE_PRIVATE).edit().putString("state", json.toString()).apply()
     }
 
-    fun isTvDevice(): Boolean {
-        val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? android.app.UiModeManager
-        val isTelevision = uiModeManager?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION
-        val hasLeanback = context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK)
-        return isTelevision || hasLeanback
-    }
+    fun isTvDevice(): Boolean = Companion.isTvDevice(context)
 }

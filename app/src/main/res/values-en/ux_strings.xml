@@ -122,4 +122,6 @@
     <string name="tv_local_source">Local folder (TV Box)</string>
     <string name="tv_permission_denied">File access is not allowed. Enable permission and try again.</string>
     <string name="tv_permission_unavailable">Cannot open file access settings. Enable permission in system app settings.</string>
+    <string name="tv_action_play">Play game</string>
+    <string name="tv_hold_ok_hint">Hold OK  Options</string>
 </resources>

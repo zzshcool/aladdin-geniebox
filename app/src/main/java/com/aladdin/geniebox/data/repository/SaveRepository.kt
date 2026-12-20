@@ -3,6 +3,7 @@ package com.aladdin.geniebox.data.repository
 import com.aladdin.geniebox.data.db.dao.SaveMetadataDao
 import com.aladdin.geniebox.data.db.entity.SaveMetadataEntity
 import com.aladdin.geniebox.data.storage.StorageManager
+import com.aladdin.geniebox.domain.model.CoreDescriptor
 import com.aladdin.geniebox.domain.model.PlatformType
 import com.aladdin.geniebox.domain.model.SaveMetadata
 import com.aladdin.geniebox.domain.model.SaveType
@@ -23,6 +24,26 @@ class SaveRepository(
     private val storageManager: StorageManager,
     private val gameDao: GameDao
 ) {
+    companion object {
+        const val STATE_FORMAT_VERSION = 1
+
+        fun isCompatible(
+            save: SaveMetadata,
+            coreId: String,
+            coreVersion: String,
+            slotIndex: Int? = null
+        ): Boolean = (slotIndex == null || save.slotIndex == slotIndex) &&
+            save.coreId == coreId &&
+            save.coreVersion == coreVersion &&
+            save.formatVersion == STATE_FORMAT_VERSION
+
+        fun isCompatible(
+            save: SaveMetadata,
+            core: CoreDescriptor?,
+            slotIndex: Int? = null
+        ): Boolean = core != null && isCompatible(save, core.coreId, core.version, slotIndex)
+    }
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun getSavesForGame(gameId: String): Flow<List<SaveMetadata>> =
         gameDao.observeIndexedGames().flatMapLatest { rows ->
@@ -72,7 +93,7 @@ class SaveRepository(
             gameId = gameId,
             coreId = coreId,
             coreVersion = coreVersion,
-            formatVersion = 1,
+            formatVersion = STATE_FORMAT_VERSION,
             saveType = saveType.name,
             slotIndex = slotIndex,
             timestamp = System.currentTimeMillis(),
@@ -85,12 +106,13 @@ class SaveRepository(
 
     suspend fun loadStateData(gameId: String, coreId: String, expectedCoreVersion: String, slotIndex: Int, previous: Boolean = false): ByteArray? = withContext(Dispatchers.IO) {
         val entity = getAvailableSavesForGame(gameId).first().firstOrNull {
-            it.slotIndex == slotIndex && it.coreId == coreId && (previous || it.coreVersion == expectedCoreVersion && it.formatVersion == 1)
+            it.slotIndex == slotIndex && it.coreId == coreId &&
+                (previous || isCompatible(it, coreId, expectedCoreVersion))
         } ?: return@withContext null
         if (previous) {
             return@withContext try {
                 DataInputStream(File("${entity.filePath}.previous").inputStream().buffered()).use {
-                    if (it.readUTF() != expectedCoreVersion || it.readInt() != 1) return@withContext null
+                    if (it.readUTF() != expectedCoreVersion || it.readInt() != STATE_FORMAT_VERSION) return@withContext null
                     it.readLong()
                     val size = it.readInt()
                     if (size <= 0 || size.toLong() > File("${entity.filePath}.previous").length()) return@withContext null
@@ -98,8 +120,7 @@ class SaveRepository(
                 }
             } catch (e: java.io.IOException) { null }
         }
-        if (entity.formatVersion != 1) return@withContext null
-        if (entity.coreVersion != expectedCoreVersion) return@withContext null
+        if (!isCompatible(entity, coreId, expectedCoreVersion)) return@withContext null
         val file = File(entity.filePath)
         storageManager.readBytes(file)
     }
@@ -107,7 +128,7 @@ class SaveRepository(
     suspend fun previousStateTimestamp(filePath: String, coreVersion: String): Long? = withContext(Dispatchers.IO) {
         try {
             DataInputStream(File("$filePath.previous").inputStream().buffered()).use {
-                if (it.readUTF() != coreVersion || it.readInt() != 1) null else it.readLong()
+                if (it.readUTF() != coreVersion || it.readInt() != STATE_FORMAT_VERSION) null else it.readLong()
             }
         } catch (e: java.io.IOException) { null }
     }
