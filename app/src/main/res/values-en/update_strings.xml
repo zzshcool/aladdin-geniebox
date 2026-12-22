@@ -6,5 +6,12 @@
     <string name="update_unavailable">Could not check for updates</string>
     <string name="update_available">Version %1$s is available on APKPure</string>
     <string name="update_open_store">Open APKPure</string>
+    <string name="update_available_drive">Version %1$s is available on Google Drive</string>
+    <string name="update_download_install">Download &amp; install</string>
+    <string name="update_downloading">Downloading update %1$s</string>
+    <string name="update_download_failed">Failed to download or verify the update</string>
+    <string name="update_open_drive">Open Google Drive</string>
+    <string name="update_install_permission_needed">Allow GenieBox to install unknown apps to continue</string>
+    <string name="update_cancel">Cancel</string>
     <string name="update_close">Close</string>
 </resources>

@@ -43,6 +43,7 @@ private val GamepadSurface = Color(0xFF29342E)
 fun VirtualGamepadOverlay(
     platform: PlatformType,
     adapter: PlayerInputSourceAdapter,
+    modifier: Modifier = Modifier,
     opacity: Float = 0.65f,
     scale: Float = 1.0f,
     vibrationEnabled: Boolean = true,
@@ -51,8 +52,7 @@ fun VirtualGamepadOverlay(
     layout: Map<String, Triple<Float, Float, Float>> = emptyMap(),
     editing: Boolean = false,
     onLayoutChange: (Map<String, Triple<Float, Float, Float>>) -> Unit = {},
-    onEditDone: () -> Unit = {},
-    modifier: Modifier = Modifier
+    onEditDone: () -> Unit = {}
 ) {
     val view = LocalView.current
     val density = LocalDensity.current
@@ -145,6 +145,7 @@ fun VirtualGamepadOverlay(
             if (platform == PlatformType.PS1) addAll(listOf("L2", "R2"))
         }
         val defaults = mutableMapOf<String, Triple<Float, Float, Float>>()
+        val frameActionRegions = mutableMapOf<Int, Pair<Offset, Float>>()
         controls.forEach { id ->
             val defaultSize = when (id) { "DPAD" -> cluster; "ANALOG" -> minOf(100f * scale, height * 0.24f)
                 "SELECT", "START" -> 60f; "L", "R", "L2", "R2" -> 48f; else -> actionSize }
@@ -207,7 +208,7 @@ fun VirtualGamepadOverlay(
                         }
                         val label = if (ps) when (id) { "A" -> "○"; "B" -> "×"; "X" -> "△"; "Y" -> "□"; else -> id } else id
                         val action = id in listOf("A", "B", "X", "Y")
-                        if (action) actionRegions[key] = Offset(x, y) to (minOf(itemWidth, itemHeight) * 0.62f)
+                        if (action) frameActionRegions[key] = Offset(x, y) to (minOf(itemWidth, itemHeight) * 0.62f)
                         GamepadButton(label, modifier = Modifier.fillMaxSize(), width = itemWidth.roundToInt(), height = itemHeight.roundToInt(),
                             interactive = !action, pressedOverride = if (action) key in heldActions else null,
                             shape = if (id == "SELECT" || id == "START") RoundedCornerShape(18.dp) else CircleShape) { pressed ->
@@ -217,6 +218,10 @@ fun VirtualGamepadOverlay(
                     }
                 }
             }
+        }
+        SideEffect {
+            actionRegions.clear()
+            actionRegions.putAll(frameActionRegions)
         }
         if (editing) {
             Column(Modifier.align(Alignment.TopCenter).widthIn(max = 300.dp).background(Color(0xEE0D1420))
@@ -308,23 +313,6 @@ fun VirtualDpad(
         directional = true,
         onButtonChange = onDirectionChange
     )
-}
-
-@Composable
-fun VirtualActionButtons(
-    platform: PlatformType,
-    onButtonChange: (key: Int, pressed: Boolean) -> Unit
-) {
-    val playStation = platform == PlatformType.PS1 || platform == PlatformType.PSP
-    val buttons = buildList {
-        add(RetroPadKey.A to if (playStation) "○" else "A")
-        add(RetroPadKey.B to if (playStation) "×" else "B")
-        if (platform == PlatformType.SFC || playStation) {
-            add(RetroPadKey.X to if (playStation) "△" else "X")
-            add(RetroPadKey.Y to if (playStation) "□" else "Y")
-        }
-    }
-    VirtualButtonCluster(buttons, directional = false, onButtonChange = onButtonChange)
 }
 
 @Composable

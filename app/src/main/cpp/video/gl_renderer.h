@@ -92,6 +92,7 @@ private:
     // Staging pixel buffer for conversion / pitch handling
     std::vector<uint8_t> mPixelStaging;
     bool mWindowNeedsInit = false;
+    bool mSurfaceNeedsDestroy = false;
     bool mHwFrameReady = false;
     bool mCoreContextResetDone = false;
 };

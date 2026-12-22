@@ -90,7 +90,7 @@ class GenieApplication : Application() {
 
         coreRegistry = CoreRegistry(this)
         nativeEmulator = NativeEmulator()
-        inputManager = InputManager(this, nativeEmulator)
+        inputManager = InputManager(this, nativeEmulator, settingsRepository)
 
         emulatorSession = EmulatorSession(
             this,
@@ -100,7 +100,8 @@ class GenieApplication : Application() {
             safBridge,
             saveRepository,
             gameRepository,
-            romSourceRepository
+            romSourceRepository,
+            settingsRepository
         )
     }
 

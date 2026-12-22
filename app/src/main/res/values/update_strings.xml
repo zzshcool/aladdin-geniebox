@@ -6,5 +6,12 @@
     <string name="update_unavailable">暫時無法檢查更新</string>
     <string name="update_available">APKPure 已有新版 %1$s</string>
     <string name="update_open_store">前往 APKPure</string>
+    <string name="update_available_drive">Google Drive 已有新版 %1$s</string>
+    <string name="update_download_install">下載並安裝</string>
+    <string name="update_downloading">正在下載更新 %1$s</string>
+    <string name="update_download_failed">下載或驗證更新檔失敗</string>
+    <string name="update_open_drive">開啟 Google Drive</string>
+    <string name="update_install_permission_needed">請先允許 GenieBox 安裝未知應用程式</string>
+    <string name="update_cancel">取消</string>
     <string name="update_close">關閉</string>
 </resources>

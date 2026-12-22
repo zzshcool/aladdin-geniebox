@@ -247,7 +247,7 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    val introMode: Flow<Int> = context.dataStore.data.map { it[intPreferencesKey("intro_mode")] ?: 0 }
+    val introMode: Flow<Int> = context.dataStore.data.map { it[intPreferencesKey("intro_mode")] ?: 1 }
     suspend fun setIntroMode(mode: Int) {
         require(mode in 0..2)
         context.dataStore.edit { it[intPreferencesKey("intro_mode")] = mode }
@@ -256,7 +256,7 @@ class SettingsRepository(private val context: Context) {
     suspend fun shouldPlayIntro(): Boolean {
         val values = context.dataStore.data.first()
         val day = java.time.LocalDate.now().toString()
-        val mode = values[intPreferencesKey("intro_mode")] ?: 0
+        val mode = values[intPreferencesKey("intro_mode")] ?: 1
         val play = mode == 0 || mode == 1 && values[stringPreferencesKey("intro_day")] != day
         if (play) context.dataStore.edit { it[stringPreferencesKey("intro_day")] = day }
         return play

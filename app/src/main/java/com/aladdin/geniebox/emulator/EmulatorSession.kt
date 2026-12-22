@@ -47,7 +47,8 @@ class EmulatorSession(
     private val safBridge: SafBridge,
     private val saveRepository: SaveRepository,
     private val gameRepository: GameRepository,
-    private val romSourceRepository: RomSourceRepository
+    private val romSourceRepository: RomSourceRepository,
+    private val settings: SettingsRepository = SettingsRepository(context)
 ) {
     companion object {
         private const val TAG = "EmulatorSession"
@@ -73,7 +74,6 @@ class EmulatorSession(
     private var emulatedFrames = 0L
     @Volatile private var rewindEnabled = false
     @Volatile private var skipLatePresentation = false
-    private val settings = SettingsRepository(context)
 
     fun supportsRewind(platform: PlatformType): Boolean = platform in setOf(
         PlatformType.NES, PlatformType.GB, PlatformType.GBA, PlatformType.SFC)
@@ -329,7 +329,7 @@ class EmulatorSession(
         // 5. 載入動態庫與遊戲 (生命週期收斂於專用 emulationDispatcher，解決 R2-06)
         _sessionState.value = EmulationSessionState.Loading(game.title)
         val reduceNesSlowdown = game.platform == PlatformType.NES &&
-            SettingsRepository(context).nesReduceSlowdown(game.id).first()
+            settings.nesReduceSlowdown(game.id).first()
         val (coreLoaded, gameLoaded) = withContext(emulationDispatcher) {
             nativeEmulator.nativeSetNesOverclocking(reduceNesSlowdown)
             _nesReduceSlowdown.value = reduceNesSlowdown

@@ -627,11 +627,11 @@ fun PlayerScreen(
                             OutlinedButton(
                                 modifier = Modifier.weight(1f).heightIn(min = 88.dp)
                                     .onFocusChanged { slotFocused = it.isFocused },
-                                shape = RoundedCornerShape(4.dp),
+                                shape = RoundedCornerShape(10.dp),
                                 border = BorderStroke(if (selected || slotFocused) 2.dp else 1.dp,
                                     if (slotFocused || selected) AladdinGold else DividerDark),
                                 colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (selected) AladdinGold.copy(alpha = 0.12f) else CardDarkFocused,
+                                    containerColor = if (selected) AladdinGold.copy(alpha = 0.14f) else CardDarkFocused,
                                     contentColor = TextPrimary),
                                 contentPadding = PaddingValues(12.dp),
                                 enabled = !menuBusy,
@@ -763,7 +763,7 @@ fun PlayerScreen(
                 }
             }
             BoxWithConstraints(
-                modifier = Modifier.fillMaxSize().background(BgDark.copy(alpha = 0.98f)).safeDrawingPadding(),
+                modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.72f)).safeDrawingPadding(),
                 contentAlignment = Alignment.Center
             ) {
                 val twoColumns = maxWidth > maxHeight
@@ -771,9 +771,10 @@ fun PlayerScreen(
                     modifier = Modifier
                         .widthIn(max = if (twoColumns) 1000.dp else 480.dp)
                         .then(if (isTvDevice) Modifier.fillMaxWidth(0.92f) else Modifier)
-                        .fillMaxHeight(if (isTvDevice) 0.9f else 0.94f)
-                        .background(CardDark, RoundedCornerShape(4.dp))
-                        .padding(16.dp),
+                        .fillMaxHeight(if (isTvDevice) 0.88f else 0.94f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(CardDark)
+                        .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(

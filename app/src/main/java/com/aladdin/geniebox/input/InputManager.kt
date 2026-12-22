@@ -38,7 +38,8 @@ interface PlayerInputSourceAdapter {
 
 class InputManager(
     private val context: Context,
-    private val nativeEmulator: NativeEmulator
+    private val nativeEmulator: NativeEmulator,
+    private val settings: SettingsRepository = SettingsRepository(context)
 ) : AndroidInputManager.InputDeviceListener, PlayerInputSourceAdapter {
 
     companion object {
@@ -94,7 +95,6 @@ class InputManager(
 
     private val _playerProfiles = MutableStateFlow<List<ControllerProfile>>(emptyList())
     val playerProfiles: StateFlow<List<ControllerProfile>> = _playerProfiles.asStateFlow()
-    private val settings = SettingsRepository(context)
     private val _disconnections = MutableSharedFlow<Int>(extraBufferCapacity = 4)
     val disconnections = _disconnections.asSharedFlow()
     private var mappingPlayerId: Int? = null

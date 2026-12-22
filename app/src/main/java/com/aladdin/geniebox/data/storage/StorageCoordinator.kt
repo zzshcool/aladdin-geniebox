@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import com.aladdin.geniebox.data.repository.RomSourceRepository
 import com.aladdin.geniebox.data.scanner.RomScanner
@@ -63,7 +64,7 @@ class StorageCoordinator(
             addDataScheme("file")
         }
         try {
-            context.registerReceiver(mediaReceiver, filter)
+            ContextCompat.registerReceiver(context, mediaReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
         } catch (e: Exception) {
             Log.w(TAG, "Failed to register media receiver", e)
         }

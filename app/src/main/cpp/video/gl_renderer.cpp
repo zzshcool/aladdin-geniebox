@@ -54,8 +54,18 @@ GLRenderer::~GLRenderer() {
 
 void GLRenderer::setNativeWindow(ANativeWindow* window) {
     std::lock_guard<std::mutex> lock(mMutex);
+    if (mWindow == window) {
+        if (window != nullptr) {
+            ANativeWindow_release(window);
+        }
+        return;
+    }
+    if (mWindow != nullptr) {
+        ANativeWindow_release(mWindow);
+    }
     mWindow = window;
     mWindowNeedsInit = (window != nullptr);
+    mSurfaceNeedsDestroy = (window == nullptr);
 }
 
 bool GLRenderer::initEGLInternal() {
@@ -141,6 +151,14 @@ bool GLRenderer::initEGLOnCurrentThread() {
 
 bool GLRenderer::ensureContextReady() {
     std::lock_guard<std::mutex> lock(mMutex);
+    if (mSurfaceNeedsDestroy) {
+        if (mDisplay != EGL_NO_DISPLAY && mSurface != EGL_NO_SURFACE) {
+            eglMakeCurrent(mDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            eglDestroySurface(mDisplay, mSurface);
+            mSurface = EGL_NO_SURFACE;
+        }
+        mSurfaceNeedsDestroy = false;
+    }
     if (!mWindow) return false;
 
     if (mWindowNeedsInit || mDisplay == EGL_NO_DISPLAY || mSurface == EGL_NO_SURFACE || mContext == EGL_NO_CONTEXT) {
@@ -215,8 +233,12 @@ void GLRenderer::destroyEGLOnCurrentThread() {
         eglTerminate(mDisplay);
         mDisplay = EGL_NO_DISPLAY;
     }
-    mWindow = nullptr;
+    if (mWindow != nullptr) {
+        ANativeWindow_release(mWindow);
+        mWindow = nullptr;
+    }
     mWindowNeedsInit = false;
+    mSurfaceNeedsDestroy = false;
 }
 
 void GLRenderer::setPixelFormat(retro_pixel_format fmt) {
@@ -361,6 +383,16 @@ void GLRenderer::calculateViewport(int winW, int winH, int& outX, int& outY, int
 
 void GLRenderer::render() {
     std::lock_guard<std::mutex> lock(mMutex);
+
+    if (mSurfaceNeedsDestroy) {
+        if (mDisplay != EGL_NO_DISPLAY && mSurface != EGL_NO_SURFACE) {
+            eglMakeCurrent(mDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            eglDestroySurface(mDisplay, mSurface);
+            mSurface = EGL_NO_SURFACE;
+        }
+        mSurfaceNeedsDestroy = false;
+        return;
+    }
 
     if (mWindowNeedsInit) {
         if (!initEGLInternal()) {

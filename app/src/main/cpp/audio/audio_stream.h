@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <vector>
 #include <mutex>
+#include <atomic>
 #include <algorithm>
 
 class AudioRingBuffer {
@@ -21,9 +22,9 @@ public:
         mHead = 0;
         mTail = 0;
         mAvailableSamples = 0;
-        mSampleRate = sampleRate;
-        mUnderrunCount = 0;
-        mOverflowCount = 0;
+        mSampleRate.store(sampleRate, std::memory_order_relaxed);
+        mUnderrunCount.store(0, std::memory_order_relaxed);
+        mOverflowCount.store(0, std::memory_order_relaxed);
     }
 
     void writeStereoSamples(int16_t left, int16_t right) {
@@ -34,7 +35,7 @@ public:
             // Buffer overflow: drop oldest samples
             mTail = (mTail + 2) % mCapacitySamples;
             mAvailableSamples -= 2;
-            mOverflowCount++;
+            mOverflowCount.fetch_add(1, std::memory_order_relaxed);
         }
 
         mBuffer[mHead] = left;
@@ -53,7 +54,7 @@ public:
             if (mAvailableSamples + 2 > mCapacitySamples) {
                 mTail = (mTail + 2) % mCapacitySamples;
                 mAvailableSamples -= 2;
-                mOverflowCount++;
+                mOverflowCount.fetch_add(1, std::memory_order_relaxed);
             }
             mBuffer[mHead] = data[i];
             mBuffer[(mHead + 1) % mCapacitySamples] = data[i + 1];
@@ -67,7 +68,7 @@ public:
         if (!outData || maxSamples == 0) return 0;
         std::lock_guard<std::mutex> lock(mMutex);
         if (mAvailableSamples == 0) {
-            mUnderrunCount++;
+            mUnderrunCount.fetch_add(1, std::memory_order_relaxed);
             return 0;
         }
 
@@ -80,21 +81,21 @@ public:
         return samplesToRead;
     }
 
-    double getSampleRate() const { return mSampleRate; }
-    size_t getUnderruns() const { return mUnderrunCount; }
-    size_t getOverflows() const { return mOverflowCount; }
+    double getSampleRate() const { return mSampleRate.load(std::memory_order_relaxed); }
+    size_t getUnderruns() const { return mUnderrunCount.load(std::memory_order_relaxed); }
+    size_t getOverflows() const { return mOverflowCount.load(std::memory_order_relaxed); }
 
 private:
-    AudioRingBuffer() : mCapacitySamples(0), mHead(0), mTail(0), mAvailableSamples(0), mSampleRate(44100.0), mUnderrunCount(0), mOverflowCount(0) {}
+    AudioRingBuffer() : mCapacitySamples(0), mHead(0), mTail(0), mAvailableSamples(0) {}
     std::mutex mMutex;
     std::vector<int16_t> mBuffer;
     size_t mCapacitySamples;
     size_t mHead;
     size_t mTail;
     size_t mAvailableSamples;
-    double mSampleRate;
-    size_t mUnderrunCount;
-    size_t mOverflowCount;
+    std::atomic<double> mSampleRate{44100.0};
+    std::atomic<size_t> mUnderrunCount{0};
+    std::atomic<size_t> mOverflowCount{0};
 };
 
 #endif

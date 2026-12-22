@@ -124,4 +124,7 @@
     <string name="tv_permission_unavailable">Cannot open file access settings. Enable permission in system app settings.</string>
     <string name="tv_action_play">Play game</string>
     <string name="tv_hold_ok_hint">Hold OK  Options</string>
+    <string name="tv_file_picker_unavailable">This TV device has no system file picker for selecting or exporting single files.</string>
+    <string name="tv_hint_options">Options</string>
+    <string name="tv_hint_switch">Switch</string>
 </resources>
