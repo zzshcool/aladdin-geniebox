@@ -44,6 +44,9 @@ class InputManager(
 
     companion object {
         const val AXIS_DIRECTION_THRESHOLD = 0.5f
+        const val SHORTCUT_QUICK_SAVE = 0
+        const val SHORTCUT_QUICK_LOAD = 1
+        const val SHORTCUT_REWIND = 2
 
         fun axisToSingleDirection(x: Float, y: Float): Int? = when {
             x < -AXIS_DIRECTION_THRESHOLD -> KeyEvent.KEYCODE_DPAD_LEFT
@@ -314,12 +317,12 @@ class InputManager(
             val isP1 = slot != null && slot.playerId == 1
             val selectHeld = isP1 && (slot!!.digitalButtons and (1 shl RetroPadKey.SELECT) != 0)
             val shortcut = when {
-                event.keyCode == KeyEvent.KEYCODE_F5 -> 0
-                event.keyCode == KeyEvent.KEYCODE_F8 -> 1
-                event.keyCode == KeyEvent.KEYCODE_F6 -> 2
-                selectHeld && keyMap(slot!!)[event.keyCode] == RetroPadKey.R -> 0
-                selectHeld && keyMap(slot!!)[event.keyCode] == RetroPadKey.L -> 1
-                selectHeld && keyMap(slot!!)[event.keyCode] == RetroPadKey.L2 -> 2
+                event.keyCode == KeyEvent.KEYCODE_F5 -> SHORTCUT_QUICK_SAVE
+                event.keyCode == KeyEvent.KEYCODE_F8 -> SHORTCUT_QUICK_LOAD
+                event.keyCode == KeyEvent.KEYCODE_F6 -> SHORTCUT_REWIND
+                selectHeld && keyMap(slot!!)[event.keyCode] == RetroPadKey.R -> SHORTCUT_QUICK_SAVE
+                selectHeld && keyMap(slot!!)[event.keyCode] == RetroPadKey.L -> SHORTCUT_QUICK_LOAD
+                selectHeld && keyMap(slot!!)[event.keyCode] == RetroPadKey.L2 -> SHORTCUT_REWIND
                 else -> null
             }
             if (shortcut != null && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {

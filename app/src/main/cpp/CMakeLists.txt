@@ -32,3 +32,5 @@ target_link_libraries(aladdin_emulator
     m
     dl
 )
+
+target_link_options(aladdin_emulator PRIVATE "-Wl,-z,max-page-size=16384")

@@ -27,6 +27,8 @@ class SettingsRepository(private val context: Context) {
         private val KEY_VISIBLE_GAMEPAD_DEFAULT_INITIALIZED = booleanPreferencesKey("virtual_gamepad_visible_default_initialized")
         val KEY_DEVICE_UI_MODE = intPreferencesKey("device_ui_mode") // 0: Auto Detect, 1: Mobile Mode, 2: TV Mode
         val KEY_THEME_MODE = intPreferencesKey("theme_mode") // 0: System, 1: Light, 2: Dark
+        val KEY_AUDIO_VOLUME = floatPreferencesKey("audio_volume")
+        val KEY_SHADER_MODE = intPreferencesKey("shader_mode") // 0: Off, 1: CRT, 2: LCD
 
         fun isTvDevice(context: Context): Boolean {
             val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? android.app.UiModeManager
@@ -39,6 +41,20 @@ class SettingsRepository(private val context: Context) {
     val aspectRatioMode: Flow<Int> = context.dataStore.data.map { it[KEY_ASPECT_RATIO_MODE] ?: 0 }
     val bilinearFilter: Flow<Boolean> = context.dataStore.data.map { it[KEY_BILINEAR_FILTER] ?: false }
     val showFpsHud: Flow<Boolean> = context.dataStore.data.map { it[KEY_SHOW_FPS_HUD] ?: false }
+    val audioVolume: Flow<Float> = context.dataStore.data.map {
+        (it[KEY_AUDIO_VOLUME] ?: 1f).coerceIn(0f, 1f)
+    }
+    val shaderMode: Flow<Int> = context.dataStore.data.map {
+        (it[KEY_SHADER_MODE] ?: 0).coerceIn(0, 2)
+    }
+
+    suspend fun setAudioVolume(volume: Float) {
+        context.dataStore.edit { it[KEY_AUDIO_VOLUME] = volume.coerceIn(0f, 1f) }
+    }
+    suspend fun setShaderMode(mode: Int) {
+        require(mode in 0..2)
+        context.dataStore.edit { it[KEY_SHADER_MODE] = mode }
+    }
     val touchOpacity: Flow<Float> = context.dataStore.data.map { it[KEY_TOUCH_OPACITY] ?: 0.65f }
     val touchScale: Flow<Float> = context.dataStore.data.map { it[KEY_TOUCH_SCALE] ?: 1.0f }
     val touchVibration: Flow<Boolean> = context.dataStore.data.map { it[KEY_TOUCH_VIBRATION] ?: true }
@@ -184,11 +200,6 @@ class SettingsRepository(private val context: Context) {
         context.dataStore.edit { it[KEY_DEVICE_UI_MODE] = mode }
     }
 
-    private fun platformFloat(key: Preferences.Key<Float>, platform: PlatformType, fallback: Float): Flow<Float> =
-        context.dataStore.data.map { values ->
-            values[floatPreferencesKey("${key.name}_${platform.id}")] ?: values[key] ?: fallback
-        }
-
     private fun touchKey(name: String, platform: PlatformType, landscape: Boolean?) =
         floatPreferencesKey("${name}_${platform.id}" + when (landscape) {
             true -> "_landscape"
@@ -267,6 +278,20 @@ class SettingsRepository(private val context: Context) {
     }
     fun gameFilter(gameId: String): Flow<Boolean> = context.dataStore.data.map {
         it[booleanPreferencesKey("game_filter_$gameId")] ?: it[KEY_BILINEAR_FILTER] ?: false
+    }
+    fun gameShaderMode(gameId: String): Flow<Int> = context.dataStore.data.map {
+        (it[intPreferencesKey("game_shader_$gameId")] ?: it[KEY_SHADER_MODE] ?: 0).coerceIn(0, 2)
+    }
+    suspend fun setGameShaderMode(gameId: String, mode: Int) {
+        require(mode in 0..2)
+        context.dataStore.edit { it[intPreferencesKey("game_shader_$gameId")] = mode }
+    }
+    fun gameResolutionScale(gameId: String): Flow<Int> = context.dataStore.data.map {
+        (it[intPreferencesKey("game_res_scale_$gameId")] ?: 1).coerceIn(1, 3)
+    }
+    suspend fun setGameResolutionScale(gameId: String, scale: Int) {
+        require(scale in 1..3)
+        context.dataStore.edit { it[intPreferencesKey("game_res_scale_$gameId")] = scale }
     }
     suspend fun setGameVideo(gameId: String, aspect: Int, filter: Boolean) {
         require(aspect in 0..2)

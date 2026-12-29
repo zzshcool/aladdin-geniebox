@@ -18,6 +18,11 @@ data class IndexedGame(
     val lastSavedTime: Long?
 )
 
+data class GameUriRef(
+    val id: String,
+    val documentUri: String
+)
+
 internal fun romDocumentKey(documentUri: String): String {
     val uri = Uri.parse(documentUri)
     return try {
@@ -61,8 +66,26 @@ interface GameDao {
     @Query(INDEXED_GAMES_QUERY)
     suspend fun getIndexedGames(): List<IndexedGame>
 
+    @Query("SELECT * FROM games WHERE id = :id LIMIT 1")
+    fun observeGameEntity(id: String): Flow<GameEntity?>
+
+    @Query("SELECT * FROM games WHERE id = :id LIMIT 1")
+    suspend fun getGameEntity(id: String): GameEntity?
+
+    @Query("SELECT id, documentUri FROM games WHERE platform = :platform")
+    fun observePlatformGameUris(platform: String): Flow<List<GameUriRef>>
+
+    @Query("SELECT id, documentUri FROM games WHERE platform = :platform")
+    suspend fun getPlatformGameUris(platform: String): List<GameUriRef>
+
     @Query("SELECT * FROM save_metadata WHERE gameId IN (:gameIds) ORDER BY timestamp DESC")
     fun observeAliasSaves(gameIds: List<String>): Flow<List<com.aladdin.geniebox.data.db.entity.SaveMetadataEntity>>
+
+    @Query("SELECT * FROM save_metadata WHERE gameId IN (:gameIds) ORDER BY timestamp DESC")
+    suspend fun getAliasSaves(gameIds: List<String>): List<com.aladdin.geniebox.data.db.entity.SaveMetadataEntity>
+
+    @Query("SELECT MAX(timestamp) FROM save_metadata WHERE slotIndex = 0")
+    fun observeLatestAutoSaveTimestamp(): Flow<Long?>
 
     @Query("DELETE FROM save_metadata WHERE id IN (:ids)")
     suspend fun removeRestoredSaves(ids: List<String>)
@@ -171,6 +194,9 @@ interface GameDao {
 
     @Query("DELETE FROM games WHERE sourceId = :sourceId")
     suspend fun deleteGamesBySource(sourceId: String)
+
+    @Query("DELETE FROM games WHERE id IN (:ids) AND isAvailable = 0")
+    suspend fun deleteUnavailableGames(ids: List<String>)
 
     @Query("SELECT COUNT(*) FROM games")
     suspend fun getTotalGameCount(): Int

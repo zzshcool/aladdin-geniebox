@@ -55,7 +55,6 @@ import coil.compose.AsyncImage
 import com.aladdin.geniebox.R
 import com.aladdin.geniebox.app.AppLanguage
 import com.aladdin.geniebox.app.GenieApplication
-import com.aladdin.geniebox.data.repository.SaveRepository
 import com.aladdin.geniebox.domain.model.Game
 import com.aladdin.geniebox.domain.model.PlatformType
 import com.aladdin.geniebox.feature.settings.hasSystemDocumentPicker
@@ -100,6 +99,7 @@ fun LibraryScreen(
     val gridState = rememberLazyGridState(restored.optInt("index"), restored.optInt("offset"))
     val cardFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     val emptyActionFocus = remember { FocusRequester() }
+    val searchCancelFocus = remember { FocusRequester() }
     val platformCategories = remember {
         LibraryCategory.entries.filter { it != LibraryCategory.FAVORITES && it != LibraryCategory.RECENT }
     }
@@ -117,20 +117,37 @@ fun LibraryScreen(
         )
     }
 
-    BackHandler(enabled = !isTvDevice, onBack = onNavigateWelcome)
-
     var selectedCategory by rememberSaveable {
         mutableStateOf(
             LibraryCategory.entries.firstOrNull { it.name == restored.optString("category") } ?: LibraryCategory.ALL
         )
     }
-    var searchQuery by rememberSaveable { mutableStateOf(restored.optString("query")) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
     var isSearchActive by remember { mutableStateOf(false) }
     var focusedGameId by rememberSaveable { mutableStateOf(restored.optString("focused").takeIf { it.isNotEmpty() }) }
 
     var sortOrder by rememberSaveable { mutableIntStateOf(restored.optInt("sort")) }
     var showSortMenu by remember { mutableStateOf(false) }
     var offlineGame by remember { mutableStateOf<Game?>(null) }
+    var actionMenuGame by remember { mutableStateOf<Game?>(null) }
+    var editGameId by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val hasActiveLibraryOverlay = showSortMenu || offlineGame != null || actionMenuGame != null ||
+        editGameId != null || isSearchActive || searchQuery.isNotEmpty()
+    // 返回鍵優先關閉選單、對話框與搜尋；手機端在最外層退回歡迎／設定引導頁，TV 端交由系統退出
+    BackHandler(enabled = !isTvDevice || hasActiveLibraryOverlay) {
+        when {
+            showSortMenu -> showSortMenu = false
+            offlineGame != null -> offlineGame = null
+            actionMenuGame != null -> actionMenuGame = null
+            editGameId != null -> editGameId = null
+            isSearchActive || searchQuery.isNotEmpty() -> {
+                searchQuery = ""
+                isSearchActive = false
+            }
+            !isTvDevice -> onNavigateWelcome()
+        }
+    }
 
     val allGames by remember { app.gameRepository.getAllGames() }.collectAsState(initial = emptyList())
     val favoriteGames by remember { app.gameRepository.getFavoriteGames() }.collectAsState(initial = emptyList())
@@ -183,7 +200,7 @@ fun LibraryScreen(
     val navigation by rememberUpdatedState {
         app.settingsRepository.saveLibraryState(
             selectedCategory.name,
-            searchQuery,
+            "",
             sortOrder,
             gridState.firstVisibleItemIndex,
             gridState.firstVisibleItemScrollOffset,
@@ -203,21 +220,24 @@ fun LibraryScreen(
             )
         }.collectLatest { delay(350); navigation() }
     }
-    LaunchedEffect(displayedGames) {
-        val ids = displayedGames.map { it.id }.toSet()
-        cardFocusRequesters.keys.retainAll(ids)
+    val displayedIds = remember(displayedGames) { displayedGames.map { it.id } }
+    val displayedIdSet = remember(displayedIds) { displayedIds.toSet() }
+    val duplicateTitles = remember(displayedGames) {
+        displayedGames.groupingBy { it.title }.eachCount().filterValues { it > 1 }.keys
+    }
+    val searchPlaceholder = if (selectedCategory == LibraryCategory.ALL) {
+        AppLanguage.text(R.string.ui_search_games)
+    } else {
+        AppLanguage.text(R.string.ux_search_in_category, selectedCategory.displayName)
+    }
+    LaunchedEffect(displayedIdSet) {
+        cardFocusRequesters.keys.retainAll(displayedIdSet)
     }
 
-    val continueGames by remember { app.gameRepository.getContinueGames() }.collectAsState(initial = emptyList())
-    val continueGame = continueGames.firstOrNull()
-    val continueSaves by remember(continueGame?.id) {
-        continueGame?.let { app.saveRepository.getAvailableSavesForGame(it.id) }
-            ?: kotlinx.coroutines.flow.flowOf(emptyList())
-    }.collectAsState(initial = emptyList())
-    val continueCore = continueGame?.let { app.coreRegistry.cores[it.platform] }
-    val continueSave = continueSaves.firstOrNull { SaveRepository.isCompatible(it, continueCore, slotIndex = 0) }
+    val continueEntry by app.latestContinueEntry.collectAsState()
+    val continueGame = continueEntry?.first
+    val continueSave = continueEntry?.second
 
-    var actionMenuGame by remember { mutableStateOf<Game?>(null) }
     var pendingFocusRestoreId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(pendingFocusRestoreId) {
         val id = pendingFocusRestoreId ?: return@LaunchedEffect
@@ -225,17 +245,21 @@ fun LibraryScreen(
         runCatching { cardFocusRequesters[id]?.requestFocus() }
         pendingFocusRestoreId = null
     }
-    LaunchedEffect(isTvDevice, displayedGames.map { it.id }, isSearchActive, searchQuery) {
-        if (!isTvDevice || isSearchActive || searchQuery.isNotEmpty()) return@LaunchedEffect
-        if (displayedGames.isEmpty()) {
+    LaunchedEffect(isTvDevice, displayedIds, isSearchActive) {
+        // 僅在搜尋框主動輸入期間停止搶焦點；從搜尋結果啟動遊戲返回時 (!isSearchActive) 仍恢復焦點
+        if (!isTvDevice || isSearchActive) return@LaunchedEffect
+        if (displayedIds.isEmpty()) {
             withFrameNanos { }
-            runCatching { emptyActionFocus.requestFocus() }
+            if (searchQuery.isNotEmpty()) {
+                runCatching { searchCancelFocus.requestFocus() }
+            } else {
+                runCatching { emptyActionFocus.requestFocus() }
+            }
             return@LaunchedEffect
         }
-        val restoreGameId = focusedGameId?.takeIf { id -> displayedGames.any { it.id == id } }
-            ?: displayedGames.firstOrNull()?.id
+        val restoreGameId = focusedGameId?.takeIf { it in displayedIdSet } ?: displayedIds.firstOrNull()
         if (restoreGameId != null) {
-            val index = displayedGames.indexOfFirst { it.id == restoreGameId }
+            val index = displayedIds.indexOf(restoreGameId)
             if (index >= 0) {
                 if (gridState.layoutInfo.visibleItemsInfo.none { it.key == restoreGameId }) {
                     gridState.scrollToItem(index)
@@ -246,7 +270,6 @@ fun LibraryScreen(
         }
     }
 
-    var editGameId by rememberSaveable { mutableStateOf<String?>(null) }
     var editTitle by rememberSaveable { mutableStateOf("") }
     var editCover by rememberSaveable { mutableStateOf<String?>(null) }
     var editError by remember { mutableStateOf<String?>(null) }
@@ -371,6 +394,18 @@ fun LibraryScreen(
                             openEditDialog(game)
                         }
                     )
+                    if (!game.isAvailable) {
+                        FocusableButton(
+                            text = AppLanguage.text(R.string.ux_remove_offline_game),
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                actionMenuGame = null
+                                coroutineScope.launch {
+                                    app.gameRepository.removeUnavailableGame(game.id)
+                                }
+                            }
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -476,7 +511,7 @@ fun LibraryScreen(
                         )
                     }
                     FocusableButton(
-                        text = AppLanguage.text(R.string.tv_action_play),
+                        text = AppLanguage.text(R.string.ui_resume_game),
                         isPrimary = true,
                         onClick = { onContinueGame(continueGame) }
                     )
@@ -520,6 +555,7 @@ fun LibraryScreen(
                                     searchQuery.isNotEmpty() -> AppLanguage.text(R.string.ui_no_results_for_value, searchQuery)
                                     selectedCategory == LibraryCategory.FAVORITES -> AppLanguage.text(R.string.ui_keep_your_favorites_here)
                                     selectedCategory == LibraryCategory.RECENT -> AppLanguage.text(R.string.ui_your_next_game_starts_here)
+                                    allGames.isNotEmpty() -> AppLanguage.text(R.string.ux_platform_empty_title)
                                     else -> AppLanguage.text(R.string.ui_start_your_collection_with_a_folder)
                                 },
                                 style = MaterialTheme.typography.titleLarge,
@@ -529,7 +565,9 @@ fun LibraryScreen(
                             Text(
                                 text = when {
                                     searchQuery.isNotEmpty() -> AppLanguage.text(R.string.ui_try_another_name_or_search_by_pinyin)
-                                    selectedCategory == LibraryCategory.FAVORITES -> AppLanguage.text(R.string.ux_favorites_hint)
+                                    selectedCategory == LibraryCategory.FAVORITES -> AppLanguage.text(
+                                        if (isTvDevice) R.string.ux_favorites_hint_tv else R.string.ux_favorites_hint
+                                    )
                                     selectedCategory == LibraryCategory.RECENT -> AppLanguage.text(R.string.ux_recent_hint)
                                     allGames.isNotEmpty() -> AppLanguage.text(R.string.ux_platform_empty_hint)
                                     else -> AppLanguage.text(R.string.ui_add_a_game_folder_from_your_phone_usb)
@@ -575,6 +613,7 @@ fun LibraryScreen(
                                 GamePosterCard(
                                     game = game,
                                     cardHeight = posterHeight,
+                                    formatBadge = if (game.title in duplicateTitles) gameFormatBadge(game) else null,
                                     focusRequester = if (isTvDevice) cardFocusRequesters.getOrPut(game.id) { FocusRequester() } else null,
                                     onPlay = {
                                         focusedGameId = game.id
@@ -601,7 +640,7 @@ fun LibraryScreen(
         Row(modifier = Modifier.fillMaxSize().background(BgDark)) {
             Column(
                 modifier = Modifier
-                    .width(236.dp)
+                    .width(192.dp)
                     .fillMaxHeight()
                     .background(RailBg)
                     .padding(horizontal = 12.dp, vertical = 12.dp),
@@ -670,10 +709,27 @@ fun LibraryScreen(
                     ).forEach { category ->
                         val platform = category.platform!!
                         val count = platformCounts[platform] ?: 0
+                        val sidebarLabel = when (platform) {
+                            PlatformType.NES -> "NES"
+                            PlatformType.GB -> "GB / GBC"
+                            PlatformType.GBA -> "GBA"
+                            PlatformType.SFC -> "SFC"
+                            PlatformType.PS1 -> "PS"
+                            PlatformType.PSP -> "PSP"
+                        }
+                        val platformIcon = when (platform) {
+                            PlatformType.NES -> R.drawable.ic_platform_nes
+                            PlatformType.GB -> R.drawable.ic_platform_gb
+                            PlatformType.GBA -> R.drawable.ic_platform_gba
+                            PlatformType.SFC -> R.drawable.ic_platform_sfc
+                            PlatformType.PS1 -> R.drawable.ic_platform_ps1
+                            PlatformType.PSP -> R.drawable.ic_platform_psp
+                        }
                         ConsoleNavItem(
-                            label = category.displayName,
+                            label = sidebarLabel,
                             selected = selectedCategory == category,
-                            dotColor = platformBrandColor(platform),
+                            iconRes = platformIcon,
+                            iconTint = platformBrandColor(platform),
                             badge = count.takeIf { it > 0 }?.toString(),
                             compact = true,
                             onClick = { selectedCategory = category }
@@ -714,7 +770,7 @@ fun LibraryScreen(
                         OutlinedTextField(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
-                            placeholder = { Text(AppLanguage.text(R.string.ui_search_games)) },
+                            placeholder = { Text(searchPlaceholder) },
                             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                             singleLine = true,
                             shape = RoundedCornerShape(10.dp),
@@ -722,6 +778,7 @@ fun LibraryScreen(
                         )
                         FocusableButton(
                             text = AppLanguage.text(R.string.ux_cancel),
+                            modifier = Modifier.focusRequester(searchCancelFocus),
                             onClick = { searchQuery = ""; isSearchActive = false }
                         )
                     } else {
@@ -794,7 +851,7 @@ fun LibraryScreen(
                                 OutlinedTextField(
                                     value = searchQuery,
                                     onValueChange = { searchQuery = it },
-                                    placeholder = { Text(AppLanguage.text(R.string.ui_search_games)) },
+                                    placeholder = { Text(searchPlaceholder) },
                                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                                     singleLine = true,
                                     shape = RoundedCornerShape(10.dp),
@@ -871,7 +928,13 @@ fun LibraryScreen(
                         OutlinedTextField(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
-                            placeholder = { Text(AppLanguage.text(R.string.ui_search_your_games), color = TextTertiary) },
+                            placeholder = {
+                                Text(
+                                    if (selectedCategory == LibraryCategory.ALL) AppLanguage.text(R.string.ui_search_your_games)
+                                    else searchPlaceholder,
+                                    color = TextTertiary
+                                )
+                            },
                             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = TextSecondary) },
                             trailingIcon = {
                                 if (searchQuery.isNotEmpty()) {
@@ -1037,10 +1100,42 @@ fun LibraryScreen(
                 )
             },
             dismissButton = {
-                TextButton(onClick = { offlineGame = null }) { Text(AppLanguage.text(R.string.ux_cancel)) }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = {
+                        offlineGame = null
+                        coroutineScope.launch {
+                            app.gameRepository.removeUnavailableGame(game.id)
+                        }
+                    }) { Text(AppLanguage.text(R.string.ux_remove_offline_game), color = AccentRed) }
+                    TextButton(onClick = { offlineGame = null }) { Text(AppLanguage.text(R.string.ux_cancel)) }
+                }
             }
         )
     }
+}
+
+@Composable
+private fun FormatBadge(text: String, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(Color.Black.copy(alpha = 0.62f))
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+    ) {
+        Text(
+            text = text,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = Color.White
+        )
+    }
+}
+
+private fun gameFormatBadge(game: Game): String {
+    val fileName = game.relativePath.substringAfterLast('/').substringAfterLast('\\')
+    val ext = fileName.substringAfterLast('.', "").trim()
+    return if (ext.isNotEmpty() && ext.length <= 5) ext.uppercase(java.util.Locale.US)
+    else game.entryType.name
 }
 
 @Composable
@@ -1052,6 +1147,7 @@ fun GamePosterCard(
     onOpenMenu: () -> Unit = onEdit,
     onFocused: () -> Unit = {},
     cardHeight: Dp = 220.dp,
+    formatBadge: String? = null,
     focusRequester: FocusRequester? = null
 ) {
     val isTvCard = focusRequester != null
@@ -1148,24 +1244,39 @@ fun GamePosterCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (coverReady) PlatformBadge(platform = game.platform) else Spacer(Modifier.width(1.dp))
-                if (!game.isAvailable) {
-                    OfflineBadge()
-                } else if (isTvCard && game.isFavorite) {
-                    Box(
-                        modifier = Modifier
-                            .size(24.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.55f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Favorite,
-                            contentDescription = null,
-                            tint = AccentRed,
-                            modifier = Modifier.size(14.dp)
-                        )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!isTvCard && formatBadge != null) {
+                        FormatBadge(text = formatBadge)
+                    }
+                    if (!game.isAvailable) {
+                        OfflineBadge()
+                    } else if (isTvCard && game.isFavorite) {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.55f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Favorite,
+                                contentDescription = null,
+                                tint = AccentRed,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
                     }
                 }
+            }
+
+            if (isTvCard && formatBadge != null) {
+                FormatBadge(
+                    text = formatBadge,
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp)
+                )
             }
 
             if (!isTvCard) {

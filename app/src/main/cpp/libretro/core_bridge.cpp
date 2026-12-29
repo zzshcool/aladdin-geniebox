@@ -34,14 +34,88 @@ void CoreBridge::setNesOverclocking(bool enabled) {
     }
 }
 
+void CoreBridge::setInternalResolution(bool ps1Enhanced, int pspScale) {
+    int clampedPsp = (pspScale < 1) ? 1 : ((pspScale > 3) ? 3 : pspScale);
+    bool changed = false;
+    if (mPs1EnhancedRes.exchange(ps1Enhanced) != ps1Enhanced) changed = true;
+    if (mPspResolutionScale.exchange(clampedPsp) != clampedPsp) changed = true;
+    if (changed) {
+        mCoreOptionsUpdated.store(true);
+    }
+}
+
 CoreBridge::~CoreBridge() {
-    unloadGame();
     unloadCore();
+}
+
+void CoreBridge::clearDiskCallbacksLocked() {
+    mHasDiskControl = false;
+    mHasDiskControlExt = false;
+    memset(&mDiskControl, 0, sizeof(mDiskControl));
+    memset(&mDiskControlExt, 0, sizeof(mDiskControlExt));
+}
+
+void CoreBridge::clearCoreSymbolsLocked() {
+    m_retro_init = nullptr;
+    m_retro_deinit = nullptr;
+    m_retro_api_version = nullptr;
+    m_retro_get_system_info = nullptr;
+    m_retro_get_system_av_info = nullptr;
+    m_retro_set_environment = nullptr;
+    m_retro_set_video_refresh = nullptr;
+    m_retro_set_audio_sample = nullptr;
+    m_retro_set_audio_sample_batch = nullptr;
+    m_retro_set_input_poll = nullptr;
+    m_retro_set_input_state = nullptr;
+    m_retro_set_controller_port_device = nullptr;
+    m_retro_reset = nullptr;
+    m_retro_run = nullptr;
+    m_retro_serialize_size = nullptr;
+    m_retro_serialize = nullptr;
+    m_retro_unserialize = nullptr;
+    m_retro_load_game = nullptr;
+    m_retro_unload_game = nullptr;
+    m_retro_get_memory_data = nullptr;
+    m_retro_get_memory_size = nullptr;
+    m_retro_cheat_reset = nullptr;
+    m_retro_cheat_set = nullptr;
+}
+
+void CoreBridge::unloadGameLocked() {
+    if (mGameLoaded) {
+        if (m_retro_unload_game) {
+            m_retro_unload_game();
+        }
+        mGameLoaded = false;
+    }
+    clearDiskCallbacksLocked();
+    GLRenderer::getInstance().resetCoreState();
+}
+
+void CoreBridge::unloadCoreLocked() {
+    if (mCoreHandle) {
+        // 無論 retro_load_game 是否成功，dlclose 前均須清理已註冊的硬體繪圖與光碟回呼
+        unloadGameLocked();
+        if (mCoreInitialized && m_retro_deinit) {
+            m_retro_deinit();
+        }
+        mCoreInitialized = false;
+        clearCoreSymbolsLocked();
+        mCapabilities = CoreCapabilities{};
+        dlclose(mCoreHandle);
+        mCoreHandle = nullptr;
+    } else {
+        mCoreInitialized = false;
+        mGameLoaded = false;
+        clearDiskCallbacksLocked();
+        clearCoreSymbolsLocked();
+        GLRenderer::getInstance().resetCoreState();
+    }
 }
 
 bool CoreBridge::loadCore(const std::string& corePath) {
     std::lock_guard<std::mutex> lock(mSessionMutex);
-    unloadCore();
+    unloadCoreLocked();
 
     mCoreHandle = dlopen(corePath.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!mCoreHandle) {
@@ -53,7 +127,7 @@ bool CoreBridge::loadCore(const std::string& corePath) {
     m_##name = reinterpret_cast<name##_t>(dlsym(mCoreHandle, #name)); \
     if (!m_##name) { \
         LOGE("Missing required symbol: %s", #name); \
-        unloadCore(); \
+        unloadCoreLocked(); \
         return false; \
     }
 
@@ -80,6 +154,10 @@ bool CoreBridge::loadCore(const std::string& corePath) {
     LOAD_SYM(retro_get_memory_size)
 #undef LOAD_SYM
 
+    // 金手指為選用符號，缺少時不影響核心載入
+    m_retro_cheat_reset = reinterpret_cast<retro_cheat_reset_t>(dlsym(mCoreHandle, "retro_cheat_reset"));
+    m_retro_cheat_set = reinterpret_cast<retro_cheat_set_t>(dlsym(mCoreHandle, "retro_cheat_set"));
+
     unsigned apiVer = m_retro_api_version();
     LOGI("Libretro core loaded: %s (API v%u)", corePath.c_str(), apiVer);
 
@@ -91,6 +169,7 @@ bool CoreBridge::loadCore(const std::string& corePath) {
     m_retro_set_input_state(inputStateCallback);
 
     m_retro_init();
+    mCoreInitialized = true;
 
     struct retro_system_info sysInfo{};
     m_retro_get_system_info(&sysInfo);
@@ -107,16 +186,8 @@ bool CoreBridge::loadCore(const std::string& corePath) {
 }
 
 void CoreBridge::unloadCore() {
-    if (mCoreHandle) {
-        if (mGameLoaded) {
-            unloadGame();
-        }
-        if (m_retro_deinit) {
-            m_retro_deinit();
-        }
-        dlclose(mCoreHandle);
-        mCoreHandle = nullptr;
-    }
+    std::lock_guard<std::mutex> lock(mSessionMutex);
+    unloadCoreLocked();
 }
 
 bool CoreBridge::loadGame(const std::string& romPath, const std::vector<uint8_t>& romBuffer) {
@@ -167,17 +238,7 @@ bool CoreBridge::loadGame(const std::string& romPath, const std::vector<uint8_t>
 
 void CoreBridge::unloadGame() {
     std::lock_guard<std::mutex> lock(mSessionMutex);
-    if (mGameLoaded) {
-        if (m_retro_unload_game) {
-            m_retro_unload_game();
-        }
-        mGameLoaded = false;
-        mHasDiskControl = false;
-        mHasDiskControlExt = false;
-        memset(&mDiskControl, 0, sizeof(mDiskControl));
-        memset(&mDiskControlExt, 0, sizeof(mDiskControlExt));
-        GLRenderer::getInstance().resetCoreState();
-    }
+    unloadGameLocked();
 }
 
 void CoreBridge::runFrame() {
@@ -235,6 +296,20 @@ bool CoreBridge::setSramData(const std::vector<uint8_t>& inSram) {
     if (size == 0 || !data || inSram.size() > size) return false;
 
     memcpy(data, inSram.data(), inSram.size());
+    return true;
+}
+
+void CoreBridge::resetCheats() {
+    std::lock_guard<std::mutex> lock(mSessionMutex);
+    if (mGameLoaded && m_retro_cheat_reset) {
+        m_retro_cheat_reset();
+    }
+}
+
+bool CoreBridge::setCheat(unsigned index, bool enabled, const std::string& code) {
+    std::lock_guard<std::mutex> lock(mSessionMutex);
+    if (!mGameLoaded || !m_retro_cheat_set || code.empty()) return false;
+    m_retro_cheat_set(index, enabled, code.c_str());
     return true;
 }
 
@@ -318,6 +393,18 @@ bool CoreBridge::envCallback(unsigned cmd, void* data) {
                 var->value = cb.mNesOverclocking.load() ? "2x-Postrender" : "disabled";
                 return true;
             }
+            if (strcmp(var->key, "pcsx_rearmed_neon_enhancement_enable") == 0) {
+                var->value = cb.mPs1EnhancedRes.load() ? "enabled" : "disabled";
+                return true;
+            }
+            if (strcmp(var->key, "ppsspp_internal_resolution") == 0) {
+                switch (cb.mPspResolutionScale.load()) {
+                    case 3: var->value = "1440x816"; break;
+                    case 2: var->value = "960x544"; break;
+                    default: var->value = "480x272"; break;
+                }
+                return true;
+            }
             return false;
         }
         case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: {
@@ -390,36 +477,58 @@ bool CoreBridge::setControllerPortDevice(unsigned port, unsigned device) {
 
 bool CoreBridge::setDiskIndex(unsigned index) {
     std::lock_guard<std::mutex> lock(mSessionMutex);
+    if (!mCoreHandle || !mGameLoaded) return false;
+
+    auto switchDisk = [&](auto getNumImages, auto setEjectState, auto setImageIndex, const char* label) -> bool {
+        if (getNumImages) {
+            unsigned total = getNumImages();
+            if (index >= total) return false;
+        }
+        if (!setImageIndex) return false;
+        if (setEjectState && !setEjectState(true)) {
+            LOGW("Disk eject failed via %s interface", label);
+            return false;
+        }
+        bool switched = setImageIndex(index);
+        bool inserted = setEjectState ? setEjectState(false) : true;
+        bool ok = switched && inserted;
+        LOGI("Disk switched via %s interface to index %u (switched=%d, inserted=%d)",
+             label, index, switched, inserted);
+        return ok;
+    };
+
     if (mHasDiskControlExt) {
-        if (mDiskControlExt.get_num_images) {
-            unsigned total = mDiskControlExt.get_num_images();
-            if (index >= total) return false;
-        }
-        if (mDiskControlExt.set_eject_state) mDiskControlExt.set_eject_state(true);
-        bool ok = mDiskControlExt.set_image_index ? mDiskControlExt.set_image_index(index) : false;
-        if (mDiskControlExt.set_eject_state) mDiskControlExt.set_eject_state(false);
-        LOGI("Disk switched via Ext interface to index %u (success=%d)", index, ok);
-        return ok;
-    } else if (mHasDiskControl) {
-        if (mDiskControl.get_num_images) {
-            unsigned total = mDiskControl.get_num_images();
-            if (index >= total) return false;
-        }
-        if (mDiskControl.set_eject_state) mDiskControl.set_eject_state(true);
-        bool ok = mDiskControl.set_image_index ? mDiskControl.set_image_index(index) : false;
-        if (mDiskControl.set_eject_state) mDiskControl.set_eject_state(false);
-        LOGI("Disk switched via Standard interface to index %u (success=%d)", index, ok);
-        return ok;
+        return switchDisk(mDiskControlExt.get_num_images, mDiskControlExt.set_eject_state,
+                          mDiskControlExt.set_image_index, "Ext");
+    }
+    if (mHasDiskControl) {
+        return switchDisk(mDiskControl.get_num_images, mDiskControl.set_eject_state,
+                          mDiskControl.set_image_index, "Standard");
     }
     LOGW("setDiskIndex called but core did not register disk control interface");
     return false;
 }
 
 unsigned CoreBridge::getDiskCount() const {
+    std::lock_guard<std::mutex> lock(mSessionMutex);
+    if (!mCoreHandle || !mGameLoaded) return 0;
     if (mHasDiskControlExt && mDiskControlExt.get_num_images) {
         return mDiskControlExt.get_num_images();
-    } else if (mHasDiskControl && mDiskControl.get_num_images) {
+    }
+    if (mHasDiskControl && mDiskControl.get_num_images) {
         return mDiskControl.get_num_images();
     }
     return 0;
+}
+
+int CoreBridge::getCurrentDiskIndex() const {
+    std::lock_guard<std::mutex> lock(mSessionMutex);
+    if (!mCoreHandle || !mGameLoaded) return -1;
+    if (mHasDiskControlExt && mDiskControlExt.get_image_index) {
+        return static_cast<int>(mDiskControlExt.get_image_index());
+    }
+    if (mHasDiskControl && mDiskControl.get_image_index) {
+        return static_cast<int>(mDiskControl.get_image_index());
+    }
+    return -1;
 }

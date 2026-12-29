@@ -7,17 +7,27 @@ import com.aladdin.geniebox.domain.model.CoreDescriptor
 import com.aladdin.geniebox.domain.model.PlatformType
 import com.aladdin.geniebox.domain.model.SaveMetadata
 import com.aladdin.geniebox.domain.model.SaveType
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.withContext
 import com.aladdin.geniebox.data.db.dao.GameDao
+import com.aladdin.geniebox.data.db.dao.GameUriRef
 import com.aladdin.geniebox.data.db.dao.romDocumentKey
 import java.io.File
 import java.io.DataInputStream
+
+sealed class SramLoadResult {
+    data object NotFound : SramLoadResult()
+    data class Loaded(val bytes: ByteArray) : SramLoadResult()
+    data object ReadError : SramLoadResult()
+}
 
 class SaveRepository(
     private val saveMetadataDao: SaveMetadataDao,
@@ -44,32 +54,81 @@ class SaveRepository(
         ): Boolean = core != null && isCompatible(save, core.coreId, core.version, slotIndex)
     }
 
+    private fun resolveAliases(
+        gameId: String,
+        documentUri: String?,
+        platformRefs: List<GameUriRef>
+    ): List<String> {
+        val documentAliases = if (documentUri == null) emptyList() else {
+            val key = romDocumentKey(documentUri)
+            platformRefs.filter { romDocumentKey(it.documentUri) == key }.map { it.id }
+        }
+        return listOf(gameId) + (documentAliases + storageManager.backupAliases(gameId))
+            .filter { it != gameId }.distinct().sorted()
+    }
+
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     fun getSavesForGame(gameId: String): Flow<List<SaveMetadata>> =
-        gameDao.observeIndexedGames().flatMapLatest { rows ->
-            val document = rows.firstOrNull { it.entry.game.id == gameId }?.entry?.game?.documentUri
-            val documentAliases = if (document == null) emptyList() else rows.filter {
-                romDocumentKey(it.entry.game.documentUri) == romDocumentKey(document)
-            }.map { it.entry.game.id }
-            val aliases = listOf(gameId) + (documentAliases + storageManager.backupAliases(gameId))
-                .filter { it != gameId }.distinct().sorted()
-            gameDao.observeAliasSaves(aliases).map { saves ->
-                saves.map { save ->
-                    val alias = aliases.indexOf(save.gameId)
-                    save.toDomain().copy(slotIndex = if (alias == 0 || save.slotIndex == 0) save.slotIndex
-                        else alias * 100 + save.slotIndex)
+        gameDao.observeGameEntity(gameId).flatMapLatest { game ->
+            val refsFlow = if (game == null) flowOf(emptyList())
+            else gameDao.observePlatformGameUris(game.platform)
+            refsFlow.flatMapLatest { refs ->
+                val aliases = resolveAliases(gameId, game?.documentUri, refs)
+                gameDao.observeAliasSaves(aliases).map { saves ->
+                    saves.map { save ->
+                        val alias = aliases.indexOf(save.gameId)
+                        save.toDomain().copy(
+                            slotIndex = if (alias == 0 || save.slotIndex == 0) save.slotIndex
+                            else alias * 100 + save.slotIndex
+                        )
+                    }
                 }
             }
         }.flowOn(Dispatchers.IO)
 
+    private fun isSaveFileReadable(save: SaveMetadata): Boolean {
+        val file = File(save.filePath)
+        val backup = File(file.parentFile, "${file.name}.bak")
+        return (file.isFile && file.canRead()) || (backup.isFile && backup.canRead())
+    }
+
     fun getAvailableSavesForGame(gameId: String): Flow<List<SaveMetadata>> =
         getSavesForGame(gameId).map { saves ->
-            saves.filter { save ->
-                val file = File(save.filePath)
-                val backup = File(file.parentFile, "${file.name}.bak")
-                (file.isFile && file.canRead()) || (backup.isFile && backup.canRead())
-            }
+            saves.filter(::isSaveFileReadable)
         }.flowOn(Dispatchers.IO)
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun observeLatestContinue(
+        continueGames: Flow<List<com.aladdin.geniebox.domain.model.Game>>,
+        cores: Map<PlatformType, CoreDescriptor>
+    ): Flow<Pair<com.aladdin.geniebox.domain.model.Game, SaveMetadata>?> = combine(
+        continueGames,
+        gameDao.observeLatestAutoSaveTimestamp()
+    ) { games, _ -> games }
+        .mapLatest { games ->
+            if (games.isEmpty()) null else findFirstCompatibleContinue(games, cores)
+        }
+        .flowOn(Dispatchers.IO)
+
+    suspend fun findFirstCompatibleContinue(
+        candidates: List<com.aladdin.geniebox.domain.model.Game>,
+        cores: Map<PlatformType, CoreDescriptor>
+    ): Pair<com.aladdin.geniebox.domain.model.Game, SaveMetadata>? = withContext(Dispatchers.IO) {
+        val platformRefsCache = mutableMapOf<String, List<GameUriRef>>()
+        for (game in candidates) {
+            val core = cores[game.platform] ?: continue
+            val refs = platformRefsCache.getOrPut(game.platform.id) {
+                gameDao.getPlatformGameUris(game.platform.id)
+            }
+            val aliases = resolveAliases(game.id, game.documentUri, refs)
+            val saves = gameDao.getAliasSaves(aliases)
+            val match = saves.asSequence()
+                .map { it.toDomain() }
+                .firstOrNull { isCompatible(it, core, slotIndex = 0) && isSaveFileReadable(it) }
+            if (match != null) return@withContext game to match
+        }
+        null
+    }
 
     suspend fun saveState(
         gameId: String,
@@ -139,20 +198,36 @@ class SaveRepository(
         storageManager.atomicWrite(file, sramData)
     }
 
-    suspend fun loadSram(platform: PlatformType, gameId: String): ByteArray? = withContext(Dispatchers.IO) {
+    suspend fun loadSramResult(platform: PlatformType, gameId: String): SramLoadResult = withContext(Dispatchers.IO) {
         val dir = storageManager.getSramDir(platform, gameId)
         val file = File(dir, "save.srm")
-        storageManager.readBytes(file) ?: run {
-            val rows = gameDao.getIndexedGames()
-            val document = rows.firstOrNull { it.entry.game.id == gameId }?.entry?.game?.documentUri
-            val aliases = storageManager.backupAliases(gameId) + rows.filter {
-                document != null && romDocumentKey(it.entry.game.documentUri) == romDocumentKey(document)
-            }.map { it.entry.game.id }
-            aliases.distinct().filter { it != gameId }.map { alias ->
-                File(storageManager.getSramDir(platform, alias), "save.srm")
-            }.sortedByDescending { it.lastModified() }.firstNotNullOfOrNull { storageManager.readBytes(it) }
+        val backup = File(dir, "save.srm.bak")
+        if (file.exists() || backup.exists()) {
+            val bytes = storageManager.readBytes(file)
+            return@withContext if (bytes != null) SramLoadResult.Loaded(bytes) else SramLoadResult.ReadError
         }
+
+        val game = gameDao.getGameEntity(gameId)
+        val refs = gameDao.getPlatformGameUris(platform.id)
+        val aliases = resolveAliases(gameId, game?.documentUri, refs).filter { it != gameId }
+        val aliasFiles = aliases.map { alias ->
+            File(storageManager.getSramDir(platform, alias), "save.srm")
+        }.filter { f ->
+            f.exists() || File(f.parentFile, "${f.name}.bak").exists()
+        }.sortedByDescending { f ->
+            maxOf(f.lastModified(), File(f.parentFile, "${f.name}.bak").lastModified())
+        }
+
+        if (aliasFiles.isEmpty()) return@withContext SramLoadResult.NotFound
+        for (aliasFile in aliasFiles) {
+            val bytes = storageManager.readBytes(aliasFile)
+            if (bytes != null) return@withContext SramLoadResult.Loaded(bytes)
+        }
+        SramLoadResult.ReadError
     }
+
+    suspend fun loadSram(platform: PlatformType, gameId: String): ByteArray? =
+        (loadSramResult(platform, gameId) as? SramLoadResult.Loaded)?.bytes
 
     private fun SaveMetadataEntity.toDomain(): SaveMetadata {
         return SaveMetadata(

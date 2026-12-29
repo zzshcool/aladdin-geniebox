@@ -40,7 +40,7 @@
     <string name="ui_keep_your_favorites_here">Keep your favorites here</string>
     <string name="ui_your_next_game_starts_here">Your next game starts here</string>
     <string name="ui_start_your_collection_with_a_folder">Start your collection with a folder</string>
-    <string name="ui_try_another_name_or_search_by_pinyin">Try another name or search by pinyin.</string>
+    <string name="ui_try_another_name_or_search_by_pinyin">Try another name or search by pinyin / zhuyin.</string>
     <string name="ui_add_a_game_folder_from_your_phone_usb">Add a game folder from your phone, USB drive or SD card.</string>
     <string name="ui_manage_game_folders">Manage game folders</string>
     <string name="ui_add_game_folder">Add game folder</string>
@@ -116,7 +116,7 @@
     <string name="ui_about_aladdin_geniebox">About Aladdin GenieBox</string>
     <string name="ui_project_license_gnu_general_public_license_v3_0">Project license: GNU General Public License v3.0 (GPL-3.0)</string>
     <string name="ui_emulator_cores_fceumm_gpl_2_0_gambatte_gpl">Emulator cores: FCEUmm (GPL-2.0), Gambatte (GPL-2.0), mGBA (MPL-2.0), Snes9x (Non-commercial), PCSX ReARMed (GPL-2.0), PPSSPP (GPL-2.0)</string>
-    <string name="ui_works_offline_with_no_ads_or_telemetry_no">Works offline with no ads or telemetry. No unauthorized commercial ROMs or BIOS files are included.</string>
+    <string name="ui_works_offline_with_no_ads_or_telemetry_no">Runs offline except when checking for updates. No ads or telemetry, and no unauthorized commercial ROMs or BIOS files are included.</string>
     <string name="ui_source_offline">Source offline</string>
     <string name="ui_unassigned">Unassigned</string>
     <string name="ui_game_controller">Game controller</string>

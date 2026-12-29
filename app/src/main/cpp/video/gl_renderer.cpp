@@ -2,6 +2,7 @@
 #include <android/log.h>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <vector>
 
@@ -22,8 +23,22 @@ static const char* FRAGMENT_SHADER =
     "precision mediump float;\n"
     "varying vec2 vTexCoord;\n"
     "uniform sampler2D uSampler;\n"
+    "uniform int uShaderMode;\n"
+    "uniform vec2 uTextureSize;\n"
     "void main() {\n"
-    "    gl_FragColor = texture2D(uSampler, vTexCoord);\n"
+    "    vec4 color = texture2D(uSampler, vTexCoord);\n"
+    "    if (uShaderMode == 1) {\n"
+    "        float scan = sin(vTexCoord.y * uTextureSize.y * 3.14159265);\n"
+    "        float dim = 1.0 - 0.22 * (scan * scan);\n"
+    "        color.rgb *= dim;\n"
+    "    } else if (uShaderMode == 2) {\n"
+    "        vec2 sub = fract(vTexCoord * uTextureSize);\n"
+    "        float gx = smoothstep(0.0, 0.14, sub.x) * smoothstep(0.0, 0.14, 1.0 - sub.x);\n"
+    "        float gy = smoothstep(0.0, 0.14, sub.y) * smoothstep(0.0, 0.14, 1.0 - sub.y);\n"
+    "        float grid = mix(0.76, 1.0, gx * gy);\n"
+    "        color.rgb *= grid;\n"
+    "    }\n"
+    "    gl_FragColor = color;\n"
     "}\n";
 
 static GLuint compileShader(GLenum type, const char* source) {
@@ -190,6 +205,8 @@ void GLRenderer::initGL() {
     mPositionHandle = glGetAttribLocation(mProgram, "aPosition");
     mTexCoordHandle = glGetAttribLocation(mProgram, "aTexCoord");
     mSamplerHandle = glGetUniformLocation(mProgram, "uSampler");
+    mShaderModeHandle = glGetUniformLocation(mProgram, "uShaderMode");
+    mTextureSizeHandle = glGetUniformLocation(mProgram, "uTextureSize");
 
     glGenTextures(1, &mTextureId);
     mTextureWidth = mTextureHeight = 0;
@@ -205,7 +222,7 @@ void GLRenderer::initGL() {
 void GLRenderer::destroyEGLOnCurrentThread() {
     std::lock_guard<std::mutex> lock(mMutex);
     if (mDisplay != EGL_NO_DISPLAY) {
-        if (mIsHwRender && mHwRenderCb.context_destroy) {
+        if (mIsHwRender && mCoreContextResetDone && mHwRenderCb.context_destroy) {
             mHwRenderCb.context_destroy();
         }
         mCoreContextResetDone = false;
@@ -255,13 +272,16 @@ void GLRenderer::setGeometry(unsigned baseW, unsigned baseH, unsigned maxW, unsi
 
 void GLRenderer::setFilterMode(bool bilinear) {
     std::lock_guard<std::mutex> lock(mMutex);
-    mBilinear = bilinear;
-    if (mTextureId != 0) {
-        glBindTexture(GL_TEXTURE_2D, mTextureId);
-        GLint filter = mBilinear ? GL_LINEAR : GL_NEAREST;
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+    // 僅標記髒旗標，延後至持有 EGL Context 的 render() 執行 glTexParameteri
+    if (mBilinear != bilinear) {
+        mBilinear = bilinear;
+        mFilterDirty = true;
     }
+}
+
+void GLRenderer::setShaderMode(int mode) {
+    std::lock_guard<std::mutex> lock(mMutex);
+    mShaderMode = std::clamp(mode, 0, 2);
 }
 
 void GLRenderer::setAspectRatioMode(AspectRatioMode mode) {
@@ -326,13 +346,21 @@ void GLRenderer::updateSoftwareFrame(const void* data, unsigned width, unsigned 
         glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
         mPixelStaging.resize(static_cast<size_t>(width) * height * 2);
         const auto* source = static_cast<const uint8_t*>(data);
+        auto* dest = reinterpret_cast<uint16_t*>(mPixelStaging.data());
         for (unsigned y = 0; y < height; ++y) {
-            for (unsigned x = 0; x < width; ++x) {
-                uint16_t pixel;
-                std::memcpy(&pixel, source + y * pitch + x * 2, sizeof(pixel));
-                const uint16_t rgba = static_cast<uint16_t>(((pixel & 0x7fff) << 1) | 1);
-                std::memcpy(mPixelStaging.data() + (static_cast<size_t>(y) * width + x) * 2,
-                            &rgba, sizeof(rgba));
+            const uint8_t* srcRowBytes = source + static_cast<size_t>(y) * pitch;
+            uint16_t* dstRow = dest + static_cast<size_t>(y) * width;
+            if ((reinterpret_cast<uintptr_t>(srcRowBytes) & 1u) == 0u) {
+                const auto* srcRow = reinterpret_cast<const uint16_t*>(srcRowBytes);
+                for (unsigned x = 0; x < width; ++x) {
+                    dstRow[x] = static_cast<uint16_t>(((srcRow[x] & 0x7fff) << 1) | 1);
+                }
+            } else {
+                for (unsigned x = 0; x < width; ++x) {
+                    uint16_t pixel;
+                    std::memcpy(&pixel, srcRowBytes + static_cast<size_t>(x) * 2, sizeof(pixel));
+                    dstRow[x] = static_cast<uint16_t>(((pixel & 0x7fff) << 1) | 1);
+                }
             }
         }
         upload(GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, mPixelStaging.data());
@@ -446,7 +474,21 @@ void GLRenderer::render() {
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, mTextureId);
+    if (mFilterDirty) {
+        GLint filter = mBilinear ? GL_LINEAR : GL_NEAREST;
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        mFilterDirty = false;
+    }
     glUniform1i(mSamplerHandle, 0);
+    if (mShaderModeHandle >= 0) {
+        glUniform1i(mShaderModeHandle, mShaderMode);
+    }
+    if (mTextureSizeHandle >= 0) {
+        glUniform2f(mTextureSizeHandle,
+                    static_cast<float>(std::max(1u, mGameWidth)),
+                    static_cast<float>(std::max(1u, mGameHeight)));
+    }
 
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 
@@ -471,7 +513,7 @@ uintptr_t GLRenderer::getCurrentFramebuffer() {
 
 void GLRenderer::resetCoreState() {
     std::lock_guard<std::mutex> lock(mMutex);
-    if (mIsHwRender && mHwRenderCb.context_destroy) {
+    if (mIsHwRender && mCoreContextResetDone && mHwRenderCb.context_destroy) {
         mHwRenderCb.context_destroy();
     }
     mIsHwRender = false;

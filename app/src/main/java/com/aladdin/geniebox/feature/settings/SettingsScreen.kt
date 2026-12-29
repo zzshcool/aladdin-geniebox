@@ -271,6 +271,8 @@ fun SettingsScreen(
     val sources by app.romSourceRepository.getAllSources().collectAsState(initial = emptyList())
     val currentAspect by app.settingsRepository.aspectRatioMode.collectAsState(initial = 0)
     val currentBilinear by app.settingsRepository.bilinearFilter.collectAsState(initial = false)
+    val currentShaderMode by app.settingsRepository.shaderMode.collectAsState(initial = 0)
+    val audioVolume by app.settingsRepository.audioVolume.collectAsState(initial = 1f)
     val showFpsHud by app.settingsRepository.showFpsHud.collectAsState(initial = false)
     val virtualGamepadMode by app.settingsRepository.virtualGamepadMode.collectAsState(initial = 0)
     val offerResume by app.settingsRepository.autoResume.collectAsState(initial = true)
@@ -789,6 +791,66 @@ fun SettingsScreen(
                                     )
                                 }
                             )
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(CardDark)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = AppLanguage.text(R.string.opt_shader),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TextPrimary
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    listOf(
+                                        R.string.opt_shader_off,
+                                        R.string.opt_shader_crt,
+                                        R.string.opt_shader_lcd
+                                    ).forEachIndexed { mode, labelRes ->
+                                        FocusableButton(
+                                            text = AppLanguage.text(labelRes),
+                                            isPrimary = currentShaderMode == mode,
+                                            onClick = {
+                                                coroutineScope.launch {
+                                                    app.settingsRepository.setShaderMode(mode)
+                                                    app.emulatorSession.setShaderMode(mode)
+                                                }
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(CardDark)
+                                    .padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = AppLanguage.text(R.string.opt_volume),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = TextPrimary
+                                )
+                                com.aladdin.geniebox.ui.component.ConsoleVolumeControls(
+                                    volume = audioVolume,
+                                    onVolumeChange = { next ->
+                                        coroutineScope.launch {
+                                            app.settingsRepository.setAudioVolume(next)
+                                            app.emulatorSession.setAudioVolume(next)
+                                        }
+                                    }
+                                )
+                            }
                         }
                     }
                 }

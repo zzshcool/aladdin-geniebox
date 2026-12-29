@@ -15,6 +15,35 @@ Java_com_aladdin_geniebox_emulator_NativeEmulator_nativeSetNesOverclocking(
 }
 
 JNIEXPORT void JNICALL
+Java_com_aladdin_geniebox_emulator_NativeEmulator_nativeSetInternalResolution(
+        JNIEnv* env, jobject thiz, jboolean ps1Enhanced, jint pspScale) {
+    CoreBridge::getInstance().setInternalResolution(ps1Enhanced == JNI_TRUE, static_cast<int>(pspScale));
+}
+
+JNIEXPORT void JNICALL
+Java_com_aladdin_geniebox_emulator_NativeEmulator_nativeResetCheats(
+        JNIEnv* env, jobject thiz) {
+    CoreBridge::getInstance().resetCheats();
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_aladdin_geniebox_emulator_NativeEmulator_nativeSetCheat(
+        JNIEnv* env, jobject thiz, jint index, jboolean enabled, jstring code) {
+    if (code == nullptr || index < 0) return JNI_FALSE;
+    const char* cCode = env->GetStringUTFChars(code, nullptr);
+    bool ok = CoreBridge::getInstance().setCheat(
+            static_cast<unsigned>(index), enabled == JNI_TRUE, cCode ? cCode : "");
+    if (cCode) env->ReleaseStringUTFChars(code, cCode);
+    return static_cast<jboolean>(ok);
+}
+
+JNIEXPORT void JNICALL
+Java_com_aladdin_geniebox_emulator_NativeEmulator_nativeWakeAudio(
+        JNIEnv* env, jobject thiz) {
+    AudioRingBuffer::getInstance().wakeAll();
+}
+
+JNIEXPORT void JNICALL
 Java_com_aladdin_geniebox_emulator_NativeEmulator_nativeInit(
         JNIEnv* env, jobject thiz,
         jstring systemDir, jstring saveDir, jstring coreAssetsDir) {
@@ -102,6 +131,7 @@ Java_com_aladdin_geniebox_emulator_NativeEmulator_nativeSerializeState(
         return nullptr;
     }
     jbyteArray arr = env->NewByteArray(static_cast<jsize>(state.size()));
+    if (!arr) return nullptr;
     env->SetByteArrayRegion(arr, 0, static_cast<jsize>(state.size()),
                             reinterpret_cast<const jbyte*>(state.data()));
     return arr;
@@ -128,6 +158,7 @@ Java_com_aladdin_geniebox_emulator_NativeEmulator_nativeGetSramData(
         return nullptr;
     }
     jbyteArray arr = env->NewByteArray(static_cast<jsize>(sram.size()));
+    if (!arr) return nullptr;
     env->SetByteArrayRegion(arr, 0, static_cast<jsize>(sram.size()),
                             reinterpret_cast<const jbyte*>(sram.data()));
     return arr;
@@ -183,10 +214,22 @@ Java_com_aladdin_geniebox_emulator_NativeEmulator_nativeGetDiskCount(
     return static_cast<jint>(CoreBridge::getInstance().getDiskCount());
 }
 
+JNIEXPORT jint JNICALL
+Java_com_aladdin_geniebox_emulator_NativeEmulator_nativeGetCurrentDiskIndex(
+        JNIEnv* env, jobject thiz) {
+    return static_cast<jint>(CoreBridge::getInstance().getCurrentDiskIndex());
+}
+
 JNIEXPORT void JNICALL
 Java_com_aladdin_geniebox_emulator_NativeEmulator_nativeSetFilterMode(
         JNIEnv* env, jobject thiz, jboolean bilinear) {
     GLRenderer::getInstance().setFilterMode(bilinear);
+}
+
+JNIEXPORT void JNICALL
+Java_com_aladdin_geniebox_emulator_NativeEmulator_nativeSetShaderMode(
+        JNIEnv* env, jobject thiz, jint mode) {
+    GLRenderer::getInstance().setShaderMode(static_cast<int>(mode));
 }
 
 JNIEXPORT void JNICALL
@@ -218,8 +261,17 @@ Java_com_aladdin_geniebox_emulator_NativeEmulator_nativeReadAudioSamples(
     jsize len = env->GetArrayLength(outBuffer);
     if (len <= 0) return 0;
 
+    if (len <= 2048) {
+        int16_t stackBuf[2048];
+        size_t readCount = AudioRingBuffer::getInstance().read(stackBuf, static_cast<size_t>(len));
+        if (readCount > 0) {
+            env->SetShortArrayRegion(outBuffer, 0, static_cast<jsize>(readCount),
+                                     reinterpret_cast<const jshort*>(stackBuf));
+        }
+        return static_cast<jint>(readCount);
+    }
     std::vector<int16_t> temp(len);
-    size_t readCount = AudioRingBuffer::getInstance().read(temp.data(), len);
+    size_t readCount = AudioRingBuffer::getInstance().read(temp.data(), static_cast<size_t>(len));
     if (readCount > 0) {
         env->SetShortArrayRegion(outBuffer, 0, static_cast<jsize>(readCount),
                                  reinterpret_cast<const jshort*>(temp.data()));

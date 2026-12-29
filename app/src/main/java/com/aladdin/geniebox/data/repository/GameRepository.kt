@@ -71,24 +71,24 @@ class GameRepository(
         combine(getAllGames(), gameDao.getFavoriteGames()) { games, favorites ->
             val byDocument = games.associateBy { romDocumentKey(it.documentUri) }
             favorites.mapNotNull { byDocument[romDocumentKey(it.game.documentUri)] }.distinctBy { it.id }
-        }
+        }.flowOn(Dispatchers.Default)
 
     fun getRecentGames(): Flow<List<Game>> =
         getAllGames().map { games ->
             games.filter { it.lastPlayedTime != null }.sortedByDescending { it.lastPlayedTime }
-        }
+        }.flowOn(Dispatchers.Default)
 
     fun getContinueGames(): Flow<List<Game>> = combine(getAllGames(), gameDao.observeResumeGames()) { games, saved ->
         val keys = saved.map { romDocumentKey(it.game.documentUri) }.toSet()
         games.filter { it.isAvailable && romDocumentKey(it.documentUri) in keys }
             .sortedByDescending { it.lastPlayedTime ?: 0L }
-    }
+    }.flowOn(Dispatchers.Default)
 
     fun searchGames(query: String): Flow<List<Game>> =
         combine(getAllGames(), gameDao.searchGames(query)) { games, matches ->
             val keys = matches.map { romDocumentKey(it.game.documentUri) }.toSet()
             games.filter { romDocumentKey(it.documentUri) in keys }
-        }
+        }.flowOn(Dispatchers.Default)
 
     suspend fun getGameById(id: String): Game? {
         val game = gameDao.getGameById(id)?.toDomain() ?: return null
@@ -96,14 +96,24 @@ class GameRepository(
         return game.copy(title = custom?.first ?: game.title, coverUri = custom?.second ?: game.coverUri)
     }
 
-    suspend fun toggleFavorite(gameId: String, currentIsFavorite: Boolean) = withContext(Dispatchers.IO) {
-        val rows = gameDao.getIndexedGames()
-        val target = rows.firstOrNull { it.entry.game.id == gameId }
+    private suspend fun resolveDocumentAliasIds(gameId: String, includeBackupAliases: Boolean): List<String> {
+        val target = gameDao.getGameEntity(gameId)
         val documentAliases = if (target == null) listOf(gameId) else {
-            val key = romDocumentKey(target.entry.game.documentUri)
-            rows.filter { romDocumentKey(it.entry.game.documentUri) == key }.map { it.entry.game.id }
+            val key = romDocumentKey(target.documentUri)
+            gameDao.getPlatformGameUris(target.platform)
+                .filter { romDocumentKey(it.documentUri) == key }
+                .map { it.id }
+                .ifEmpty { listOf(gameId) }
         }
-        val aliases = (documentAliases + storageManager.backupAliases(gameId)).distinct()
+        return if (includeBackupAliases) {
+            (documentAliases + storageManager.backupAliases(gameId)).distinct()
+        } else {
+            documentAliases.distinct()
+        }
+    }
+
+    suspend fun toggleFavorite(gameId: String, currentIsFavorite: Boolean) = withContext(Dispatchers.IO) {
+        val aliases = resolveDocumentAliasIds(gameId, includeBackupAliases = true)
         if (currentIsFavorite) {
             gameDao.removeDocumentFavorites(aliases)
         } else {
@@ -111,12 +121,29 @@ class GameRepository(
         }
     }
 
-    suspend fun recordGamePlay(gameId: String, coreId: String) {
+    suspend fun removeUnavailableGame(gameId: String) = withContext(Dispatchers.IO) {
+        val ids = resolveDocumentAliasIds(gameId, includeBackupAliases = false)
+        gameDao.deleteUnavailableGames(ids)
+    }
+
+    suspend fun recordGamePlay(gameId: String, coreId: String) = withContext(Dispatchers.IO) {
         val existing = playHistoryDao.getPlayHistory(gameId)
         val history = PlayHistoryEntity(
             gameId = gameId,
             lastPlayedTime = System.currentTimeMillis(),
-            totalPlaySeconds = (existing?.totalPlaySeconds ?: 0L) + 1L,
+            totalPlaySeconds = existing?.totalPlaySeconds ?: 0L,
+            lastUsedCoreId = coreId
+        )
+        playHistoryDao.recordPlay(history)
+    }
+
+    suspend fun addPlayDuration(gameId: String, coreId: String, elapsedSeconds: Long) = withContext(Dispatchers.IO) {
+        if (elapsedSeconds <= 0L) return@withContext
+        val existing = playHistoryDao.getPlayHistory(gameId)
+        val history = PlayHistoryEntity(
+            gameId = gameId,
+            lastPlayedTime = System.currentTimeMillis(),
+            totalPlaySeconds = (existing?.totalPlaySeconds ?: 0L) + elapsedSeconds,
             lastUsedCoreId = coreId
         )
         playHistoryDao.recordPlay(history)

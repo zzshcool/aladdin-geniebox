@@ -8,24 +8,20 @@ import android.view.PixelCopy
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.content.ActivityNotFoundException
+import android.content.Intent
 import java.io.File
-import java.text.DateFormat
-import java.util.Date
+import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.collect
-import coil.compose.AsyncImage
-import coil.request.ImageRequest
-import androidx.compose.ui.platform.LocalContext
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.background
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -43,19 +39,20 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.aladdin.geniebox.app.GenieApplication
 import com.aladdin.geniebox.domain.model.EmulationSessionState
 import com.aladdin.geniebox.domain.model.Game
-import com.aladdin.geniebox.domain.model.PlatformType
+import com.aladdin.geniebox.data.repository.CheatEntry
 import com.aladdin.geniebox.data.repository.SaveRepository
-import com.aladdin.geniebox.data.repository.SettingsRepository
+import com.aladdin.geniebox.emulator.EmulatorSession
+import com.aladdin.geniebox.feature.settings.hasSystemDocumentPicker
+import com.aladdin.geniebox.input.InputManager
+import com.aladdin.geniebox.input.InputMode
 import com.aladdin.geniebox.ui.component.FocusableButton
 import com.aladdin.geniebox.ui.component.VirtualGamepadOverlay
 import com.aladdin.geniebox.ui.theme.*
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.draw.clip
 
 @Composable
 fun PlayerScreen(
@@ -65,11 +62,12 @@ fun PlayerScreen(
 ) {
     val app = GenieApplication.instance
     val coroutineScope = rememberCoroutineScope()
-    val context = LocalContext.current
     var gameSurface by remember { mutableStateOf<SurfaceView?>(null) }
     val core = app.coreRegistry.cores[game.platform]
     val availableSaves by remember(game.id) { app.saveRepository.getAvailableSavesForGame(game.id) }.collectAsState(initial = emptyList())
-    val compatibleSaves = availableSaves.filter { SaveRepository.isCompatible(it, core) }
+    val compatibleSaves = remember(availableSaves, core) {
+        availableSaves.filter { SaveRepository.isCompatible(it, core) }
+    }
     val playbackSpeed by app.emulatorSession.playbackSpeed.collectAsState()
     val muteFastForward by app.emulatorSession.muteFastForward.collectAsState()
     val nesReduceSlowdown by app.emulatorSession.nesReduceSlowdown.collectAsState()
@@ -91,10 +89,20 @@ fun PlayerScreen(
     var draftLayout by remember(game.id, landscape) { mutableStateOf<Map<String, Triple<Float, Float, Float>>>(emptyMap()) }
     val gameAspect by remember(game.id) { app.settingsRepository.gameAspectRatio(game.id) }.collectAsState(initial = 0)
     val gameFilter by remember(game.id) { app.settingsRepository.gameFilter(game.id) }.collectAsState(initial = false)
+    val gameShader by remember(game.id) { app.settingsRepository.gameShaderMode(game.id) }.collectAsState(initial = 0)
+    val resolutionScale by remember(game.id) { app.settingsRepository.gameResolutionScale(game.id) }.collectAsState(initial = 1)
+    val audioVolume by app.settingsRepository.audioVolume.collectAsState(initial = 1f)
     val rewindEnabled by remember(game.id) { app.settingsRepository.rewindEnabled(game.id) }.collectAsState(initial = false)
     val frameSkip by remember(game.id) { app.settingsRepository.frameSkip(game.id) }.collectAsState(initial = false)
     val rewindReady by app.emulatorSession.rewindReady.collectAsState()
-    val performance by app.emulatorSession.performance.collectAsState()
+    val context = LocalContext.current
+    var cheats by remember(game.id) { mutableStateOf<List<CheatEntry>>(emptyList()) }
+    var showAddCheatDialog by remember { mutableStateOf(false) }
+    var newCheatName by remember { mutableStateOf("") }
+    var newCheatCode by remember { mutableStateOf("") }
+    LaunchedEffect(game.id) {
+        cheats = app.cheatRepository.loadCheats(game.id)
+    }
 
 
     val playerProfiles by app.inputManager.playerProfiles.collectAsState()
@@ -106,14 +114,17 @@ fun PlayerScreen(
 
     var showPauseMenu by remember { mutableStateOf(false) }
     var selectedSaveSlot by remember { mutableIntStateOf(1) }
-    var pauseSection by remember { mutableIntStateOf(0) }
+    var pausePage by remember { mutableStateOf(PauseSubPage.ROOT) }
     var pendingOverwriteSlot by remember { mutableStateOf<Int?>(null) }
+    var pendingResetConfirm by remember { mutableStateOf(false) }
     var pauseStatusText by remember { mutableStateOf("") }
     var operationInProgress by remember { mutableStateOf(false) }
     val checkpointSaving by app.emulatorSession.checkpointSaving.collectAsState()
     val menuBusy = operationInProgress || checkpointSaving
     var allowDiscard by remember { mutableStateOf(false) }
     val resumeFocusRequester = remember { FocusRequester() }
+    val subPageBackFocusRequester = remember { FocusRequester() }
+    val failedBackFocusRequester = remember { FocusRequester() }
     var totalDiscs by remember { mutableIntStateOf(0) }
     var currentDiscIndex by remember { mutableIntStateOf(0) }
 
@@ -182,23 +193,108 @@ fun PlayerScreen(
         }
     }
 
+    suspend fun persistCheats(updated: List<CheatEntry>, message: String? = null) {
+        val saved = app.cheatRepository.saveCheats(game.id, updated)
+        if (saved) {
+            cheats = updated
+            app.emulatorSession.applyCheats(updated)
+            if (message != null) pauseStatusText = message
+        } else {
+            pauseStatusText = AppLanguage.text(R.string.ux_action_failed, "")
+        }
+    }
+
+    fun updateCheats(updated: List<CheatEntry>, message: String? = null) {
+        runMenuOperation {
+            persistCheats(updated, message)
+        }
+    }
+
+    val importCheatLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            coroutineScope.launch {
+                // 等待由 OpenDocument 觸發的背景 checkpoint 完成，避免被 menuBusy 靜默略過
+                app.emulatorSession.checkpointSaving.first { !it }
+                runMenuOperation {
+                    val result = withContext(Dispatchers.IO) {
+                        val maxBytes = 1024 * 1024
+                        var tooLarge = false
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { input ->
+                            val buffer = ByteArray(8192)
+                            val out = java.io.ByteArrayOutputStream()
+                            var total = 0
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                total += read
+                                if (total > maxBytes) {
+                                    tooLarge = true
+                                    return@use null
+                                }
+                                out.write(buffer, 0, read)
+                            }
+                            out.toByteArray()
+                        }
+                        if (tooLarge) null to true
+                        else (bytes?.let { app.cheatRepository.parseChtFile(it.toString(Charsets.UTF_8)) } ?: emptyList()) to false
+                    }
+                    val (parsed, tooLarge) = result
+                    if (tooLarge) {
+                        pauseStatusText = AppLanguage.text(R.string.opt_cheat_import_too_large)
+                    } else if (parsed.isNullOrEmpty()) {
+                        pauseStatusText = AppLanguage.text(R.string.opt_cheat_import_empty)
+                    } else {
+                        val seenCodes = cheats.map { it.code.trim().lowercase() }.toMutableSet()
+                        val uniqueNew = parsed.filter { seenCodes.add(it.code.trim().lowercase()) }
+                        if (uniqueNew.isEmpty()) {
+                            pauseStatusText = AppLanguage.text(R.string.opt_cheat_imported, 0)
+                        } else {
+                            persistCheats(cheats + uniqueNew, AppLanguage.text(R.string.opt_cheat_imported, uniqueNew.size))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun resumeAndClosePauseMenu(): Boolean {
+        val resumed = app.emulatorSession.resume()
+        if (resumed) {
+            showPauseMenu = false
+        }
+        return resumed
+    }
+
+    fun exitFromPlayer(forceDiscard: Boolean = true) {
+        if (menuBusy) return
+        runMenuOperation {
+            app.emulatorSession.stopGame(forceDiscard = forceDiscard)
+            showPauseMenu = false
+            showResumePrompt = false
+            onExitGame()
+        }
+    }
+
     fun quickAction(action: Int) {
-        if (menuBusy || editingControls || sessionState !is EmulationSessionState.Running && sessionState !is EmulationSessionState.Paused) return
+        if (menuBusy || editingControls ||
+            (sessionState !is EmulationSessionState.Running && sessionState !is EmulationSessionState.Paused)
+        ) return
         app.emulatorSession.pause()
-        app.inputManager.setMenuIntercept(true)
         showPauseMenu = true
-        runMenuOperation(saving = action == 0) {
+        runMenuOperation(saving = action == InputManager.SHORTCUT_QUICK_SAVE) {
             val ok = when (action) {
-                0 -> saveWithPreview(1, stop = false)
-                1 -> app.emulatorSession.loadManualState(1)
-                else -> app.emulatorSession.rewind()
+                InputManager.SHORTCUT_QUICK_SAVE -> saveWithPreview(1, stop = false)
+                InputManager.SHORTCUT_QUICK_LOAD -> app.emulatorSession.loadManualState(1)
+                InputManager.SHORTCUT_REWIND -> app.emulatorSession.rewind()
+                else -> false
             }
             if (ok) {
-                app.emulatorSession.resume()
-                val resumed = app.emulatorSession.sessionState.value is EmulationSessionState.Running
-                showPauseMenu = !resumed
-                app.inputManager.setMenuIntercept(!resumed)
-            } else pauseStatusText = AppLanguage.text(R.string.opt_quick_failed)
+                resumeAndClosePauseMenu()
+            } else {
+                pauseStatusText = AppLanguage.text(R.string.opt_quick_failed)
+            }
         }
     }
     val shortcut by rememberUpdatedState<(Int) -> Unit> { quickAction(it) }
@@ -207,13 +303,57 @@ fun PlayerScreen(
         onDispose { app.inputManager.gameShortcutHandler = null }
     }
 
-    LaunchedEffect(showPauseMenu) {
-        if (showPauseMenu) {
-            totalDiscs = app.emulatorSession.getDiskCount()
-            if (isTvDevice) {
-                withFrameNanos { }
-                runCatching { resumeFocusRequester.requestFocus() }
+    // 統一由工作階段與覆蓋層狀態決定輸入模式，避免失敗頁或載入中被遊戲吃掉按鍵
+    LaunchedEffect(
+        sessionState,
+        showPauseMenu,
+        showResumePrompt,
+        editingControls,
+        showAddCheatDialog,
+        pendingOverwriteSlot,
+        pendingResetConfirm
+    ) {
+        val mode = when {
+            sessionState is EmulationSessionState.Failed ||
+                sessionState is EmulationSessionState.Preparing ||
+                sessionState is EmulationSessionState.Loading ||
+                sessionState is EmulationSessionState.Stopping ||
+                sessionState is EmulationSessionState.Idle -> {
+                if (showPauseMenu) showPauseMenu = false
+                InputMode.UI_NAVIGATION
             }
+            showPauseMenu || showResumePrompt || editingControls || showAddCheatDialog ||
+                pendingOverwriteSlot != null || pendingResetConfirm ||
+                sessionState is EmulationSessionState.Paused -> InputMode.PAUSE_MENU
+            else -> InputMode.IN_GAME
+        }
+        app.inputManager.setInputMode(mode)
+    }
+
+    LaunchedEffect(sessionState is EmulationSessionState.Failed) {
+        if (sessionState is EmulationSessionState.Failed && isTvDevice) {
+            withFrameNanos { }
+            runCatching { failedBackFocusRequester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(showPauseMenu, sessionState) {
+        if (showPauseMenu && (sessionState is EmulationSessionState.Running || sessionState is EmulationSessionState.Paused)) {
+            pausePage = PauseSubPage.ROOT
+            totalDiscs = app.emulatorSession.getDiskCount()
+            val actualIndex = app.emulatorSession.getCurrentDiskIndex()
+            if (actualIndex >= 0) currentDiscIndex = actualIndex
+        }
+    }
+
+    LaunchedEffect(showPauseMenu, pausePage, sessionState) {
+        if (!isTvDevice || !showPauseMenu) return@LaunchedEffect
+        if (sessionState !is EmulationSessionState.Running && sessionState !is EmulationSessionState.Paused) return@LaunchedEffect
+        withFrameNanos { }
+        when (pausePage) {
+            PauseSubPage.ROOT -> runCatching { resumeFocusRequester.requestFocus() }
+            PauseSubPage.SAVES, PauseSubPage.OPTIONS, PauseSubPage.CHEATS ->
+                runCatching { subPageBackFocusRequester.requestFocus() }
         }
     }
 
@@ -221,7 +361,6 @@ fun PlayerScreen(
     LaunchedEffect(game.id) {
         if (app.emulatorSession.pauseActiveGame(game.id)) {
             showPauseMenu = true
-            app.inputManager.setMenuIntercept(true)
             return@LaunchedEffect
         }
         app.emulatorSession.setPlaybackSpeed(app.settingsRepository.gameSpeed(game.id).first())
@@ -234,7 +373,6 @@ fun PlayerScreen(
         } else if (app.settingsRepository.autoResume.first() && resumeSave != null) {
             resumeTimestamp = resumeSave.timestamp
             showResumePrompt = true
-            app.inputManager.setMenuIntercept(true)
         } else {
             app.emulatorSession.startGame(game, autoLoadResumeState = false)
         }
@@ -244,7 +382,6 @@ fun PlayerScreen(
         if (sessionState is EmulationSessionState.Paused && !operationInProgress &&
             app.emulatorSession.sessionState.value is EmulationSessionState.Paused) {
             showPauseMenu = true
-            app.inputManager.setMenuIntercept(true)
         }
     }
 
@@ -261,26 +398,48 @@ fun PlayerScreen(
         app.inputManager.disconnections.collect { player ->
             if (app.emulatorSession.sessionState.value is EmulationSessionState.Running) {
                 app.emulatorSession.pause()
-                app.inputManager.setMenuIntercept(true)
                 pauseStatusText = AppLanguage.text(R.string.play_controller_disconnected, player)
                 showPauseMenu = true
             }
         }
     }
 
-    // 返回鍵攔截：優先開啟暫停選單，避免直接退出
+    // 返回鍵攔截：依目前覆蓋層與工作階段決定動作，載入與失敗頁禁止開啟暫停選單
     BackHandler {
         if (editingControls) { editingControls = false; return@BackHandler }
-        if (showResumePrompt) return@BackHandler
-        if (menuBusy || pendingOverwriteSlot != null) return@BackHandler
-        if (showPauseMenu) {
-            showPauseMenu = false
-            app.inputManager.setMenuIntercept(false)
-            app.emulatorSession.resume()
-        } else {
-            showPauseMenu = true
-            app.inputManager.setMenuIntercept(true)
-            app.emulatorSession.pause()
+        if (showAddCheatDialog) { showAddCheatDialog = false; return@BackHandler }
+        if (pendingOverwriteSlot != null) { pendingOverwriteSlot = null; return@BackHandler }
+        if (pendingResetConfirm) { pendingResetConfirm = false; return@BackHandler }
+        if (menuBusy) return@BackHandler
+        if (showResumePrompt) {
+            showResumePrompt = false
+            onExitGame()
+            return@BackHandler
+        }
+        when (sessionState) {
+            is EmulationSessionState.Failed, is EmulationSessionState.Idle -> {
+                exitFromPlayer(forceDiscard = true)
+            }
+            is EmulationSessionState.Preparing,
+            is EmulationSessionState.Loading,
+            is EmulationSessionState.Stopping -> {
+                // 載入／準備／停止中禁止進入暫停選單，等待當前流程結束
+            }
+            is EmulationSessionState.Running -> {
+                app.emulatorSession.pause()
+                showPauseMenu = true
+            }
+            is EmulationSessionState.Paused -> {
+                if (showPauseMenu) {
+                    if (pausePage != PauseSubPage.ROOT) {
+                        pausePage = PauseSubPage.ROOT
+                    } else {
+                        resumeAndClosePauseMenu()
+                    }
+                } else {
+                    showPauseMenu = true
+                }
+            }
         }
     }
 
@@ -364,23 +523,10 @@ fun PlayerScreen(
             )
         }
         if (showFpsHud && sessionState is EmulationSessionState.Running) {
-            val runState = sessionState as EmulationSessionState.Running
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(16.dp)
-                    .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(4.dp))
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-            ) {
-                Text(
-                    text = "FPS: ${"%.1f".format(runState.fps)} / ${"%.1f".format(performance.targetFps)}" +
-                        "\n${"%.1f".format(performance.frameMs)} ms · ${AppLanguage.text(R.string.opt_late_frames, performance.lateFrames)}" +
-                        "\nAudio: ${runState.audioUnderruns} / ${performance.outputUnderruns}",
-                    fontSize = 12.sp,
-                    color = AccentGreen,
-                    fontWeight = FontWeight.Bold
-                )
-            }
+            FpsHudOverlay(
+                performanceFlow = app.emulatorSession.performance,
+                modifier = Modifier.align(Alignment.TopStart)
+            )
         }
 
         // 載入 / 準備中狀態
@@ -445,272 +591,20 @@ fun PlayerScreen(
                             textAlign = TextAlign.Center
                         )
                         Spacer(modifier = Modifier.height(8.dp))
-                        FocusableButton(
-                            text = AppLanguage.text(R.string.ui_back_to_library),
-                            isPrimary = true,
-                            onClick = {
-                                coroutineScope.launch {
-                                    app.emulatorSession.stopGame()
-                                    onExitGame()
-                                }
-                            }
-                        )
-                    }
-                }
-            }
-            else -> {}
-        }
-
-        // 暫停選單 (Pause Menu)
-        if (showPauseMenu) {
-            val selectedSave = availableSaves.firstOrNull { it.coreId == core?.coreId && it.slotIndex == selectedSaveSlot }
-            val previousTimestamp by produceState<Long?>(null, selectedSave, core?.version) {
-                value = null
-                selectedSave?.let { value = app.saveRepository.previousStateTimestamp(it.filePath, core?.version ?: "") }
-            }
-            val primaryActions: @Composable ColumnScope.() -> Unit = {
-                FocusableButton(
-                    text = AppLanguage.text(R.string.ui_resume_game),
-                    modifier = Modifier.fillMaxWidth().focusRequester(resumeFocusRequester),
-                    isPrimary = true,
-                    enabled = !menuBusy,
-                    onClick = {
-                        showPauseMenu = false
-                        app.inputManager.setMenuIntercept(false)
-                        app.emulatorSession.resume()
-                    }
-                )
-                FocusableButton(
-                    text = AppLanguage.text(R.string.ui_save_and_return_to_library),
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !menuBusy,
-                    onClick = {
-                        runMenuOperation(saving = true) {
-                            val success = saveWithPreview(0, stop = true)
-                            allowDiscard = !success
-                            if (success) {
-                                app.inputManager.setMenuIntercept(false)
-                                onExitGame()
-                            }
-                        }
-                    }
-                )
-                FocusableButton(
-                    text = AppLanguage.text(R.string.ui_restart),
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !menuBusy,
-                    onClick = {
-                        runMenuOperation {
-                            app.emulatorSession.reset()
-                            showPauseMenu = false
-                            app.inputManager.setMenuIntercept(false)
-                            app.emulatorSession.resume()
-                        }
-                    }
-                )
-                FocusableButton(
-                    text = AppLanguage.text(R.string.ui_leave_without_saving),
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !menuBusy,
-                    onClick = {
-                        runMenuOperation {
-                            val result = app.emulatorSession.stopGame(forceDiscard = true)
-                            if (result.success) {
-                                app.inputManager.setMenuIntercept(false)
-                                onExitGame()
-                            }
-                        }
-                    }
-                )
-            }
-            val speedActions: @Composable ColumnScope.() -> Unit = {
-                Text(AppLanguage.text(R.string.opt_game_video), color = TextPrimary)
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                    listOf(R.string.ui_original_default, R.string.ui_integer_scaling, R.string.ui_stretch_to_screen).forEachIndexed { index, label ->
-                        TextButton(enabled = !menuBusy, onClick = { runMenuOperation {
-                            app.settingsRepository.setGameVideo(game.id, index, gameFilter)
-                            app.emulatorSession.setAspectRatioMode(index)
-                        } }) { Text(AppLanguage.text(label), color = if (gameAspect == index) AladdinGold else TextSecondary) }
-                    }
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(AppLanguage.text(R.string.opt_filter), Modifier.weight(1f), color = TextPrimary)
-                    Switch(checked = gameFilter, enabled = !menuBusy, onCheckedChange = { value -> runMenuOperation {
-                        app.settingsRepository.setGameVideo(game.id, gameAspect, value)
-                        app.emulatorSession.setFilterMode(value)
-                    } })
-                }
-                FocusableButton(text = AppLanguage.text(R.string.opt_edit_controls), enabled = !menuBusy, onClick = {
-                    app.inputManager.releaseAllInputs(); draftLayout = savedLayout; editingControls = true
-                })
-                FocusableButton(text = AppLanguage.text(R.string.opt_reset_game_controls), enabled = !menuBusy,
-                    onClick = { runMenuOperation { app.settingsRepository.resetControlLayout(game.platform, landscape, game.id) } })
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(AppLanguage.text(R.string.opt_frame_skip), Modifier.weight(1f), color = TextPrimary)
-                    Switch(checked = frameSkip, enabled = !menuBusy, onCheckedChange = { value -> runMenuOperation {
-                        app.settingsRepository.setFrameSkip(game.id, value); app.emulatorSession.setFrameSkip(value)
-                    } })
-                }
-                Text(AppLanguage.text(R.string.opt_performance_hint), color = TextSecondary, fontSize = 12.sp)
-                if (app.emulatorSession.supportsRewind(game.platform)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(AppLanguage.text(R.string.opt_rewind), Modifier.weight(1f), color = TextPrimary)
-                        Switch(checked = rewindEnabled, enabled = !menuBusy, onCheckedChange = { value -> runMenuOperation {
-                            app.settingsRepository.setRewindEnabled(game.id, value); app.emulatorSession.configureRewind(value)
-                        } })
-                    }
-                    Text(AppLanguage.text(R.string.opt_rewind_hint), color = TextSecondary, fontSize = 12.sp)
-                    TextButton(enabled = rewindReady && !menuBusy, onClick = { quickAction(2) }) { Text(AppLanguage.text(R.string.opt_rewind)) }
-                }
-                Text(AppLanguage.text(R.string.opt_shortcuts), color = TextSecondary, fontSize = 12.sp)
-                Text(AppLanguage.text(R.string.play_speed), color = TextPrimary)
-                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    SettingsRepository.GAME_SPEEDS.forEach { speed ->
-                        FocusableButton(
-                            text = "${speed.toString().removeSuffix(".0")}×",
-                            isPrimary = playbackSpeed == speed,
-                            enabled = !menuBusy,
-                            onClick = {
-                                runMenuOperation {
-                                    app.settingsRepository.setGameSpeed(game.id, speed)
-                                    app.emulatorSession.setPlaybackSpeed(speed)
-                                }
-                            }
-                        )
-                    }
-                }
-                Text(AppLanguage.text(R.string.play_speed_hint), color = TextSecondary, fontSize = 12.sp)
-                if (game.platform == PlatformType.NES) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(AppLanguage.text(R.string.play_nes_reduce_slowdown), modifier = Modifier.weight(1f), color = TextPrimary)
-                        Switch(
-                            checked = nesReduceSlowdown,
-                            enabled = !menuBusy,
-                            onCheckedChange = { enabled ->
-                                runMenuOperation {
-                                    if (app.emulatorSession.setNesReduceSlowdown(game.id, enabled)) {
-                                        app.settingsRepository.setNesReduceSlowdown(game.id, enabled)
-                                    }
-                                }
-                            }
-                        )
-                    }
-                    Text(AppLanguage.text(R.string.play_nes_reduce_slowdown_hint), color = TextSecondary, fontSize = 12.sp)
-                }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(AppLanguage.text(R.string.play_mute_fast_forward), modifier = Modifier.weight(1f), color = TextPrimary)
-                    Switch(
-                        checked = muteFastForward,
-                        enabled = !menuBusy,
-                        onCheckedChange = { enabled ->
-                            runMenuOperation {
-                                app.settingsRepository.setMuteFastForward(enabled)
-                                app.emulatorSession.setMuteFastForward(enabled)
-                            }
-                        }
-                    )
-                }
-            }
-            val stateActions: @Composable ColumnScope.() -> Unit = {
-                ((1..5).toList() + availableSaves.filter { it.slotIndex > 5 }.map { it.slotIndex }.distinct()).chunked(2).forEach { row ->
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        row.forEach { slot ->
-                            val saved = availableSaves.firstOrNull { it.coreId == core?.coreId && it.slotIndex == slot }
-                            val status = when {
-                                saved == null -> AppLanguage.text(R.string.play_empty_slot)
-                                saved !in compatibleSaves -> AppLanguage.text(R.string.play_incompatible_slot)
-                                else -> AppLanguage.text(R.string.play_saved_slot)
-                            }
-                            var slotFocused by remember { mutableStateOf(false) }
-                            val selected = slot == selectedSaveSlot
-                            OutlinedButton(
-                                modifier = Modifier.weight(1f).heightIn(min = 88.dp)
-                                    .onFocusChanged { slotFocused = it.isFocused },
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(if (selected || slotFocused) 2.dp else 1.dp,
-                                    if (slotFocused || selected) AladdinGold else DividerDark),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    containerColor = if (selected) AladdinGold.copy(alpha = 0.14f) else CardDarkFocused,
-                                    contentColor = TextPrimary),
-                                contentPadding = PaddingValues(12.dp),
-                                enabled = !menuBusy,
-                                onClick = { selectedSaveSlot = slot }
-                            ) {
-                                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(AppLanguage.text(R.string.ui_slot_value, slot), fontWeight = FontWeight.Bold,
-                                            modifier = Modifier.weight(1f))
-                                        RadioButton(selected = selected, onClick = null, modifier = Modifier.size(20.dp))
-                                    }
-                                    saved?.thumbnailPath?.let { path ->
-                                        AsyncImage(model = File(path), contentDescription = AppLanguage.text(R.string.play_save_preview),
-                                            modifier = Modifier.fillMaxWidth().height(56.dp).background(Color.Black))
-                                    }
-                                    Text(status, color = if (saved != null && saved in compatibleSaves) AccentGreen else TextSecondary,
-                                        fontSize = 12.sp)
-                                    saved?.let {
-                                        Text(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(it.timestamp)),
-                                            color = TextSecondary, fontSize = 11.sp)
-                                    }
-                                }
-                            }
-                        }
-                        if (row.size == 1) Spacer(Modifier.weight(1f))
-                    }
-                }
-                if (selectedSave != null) {
-                    if (selectedSave.thumbnailPath == null) {
-                        Text(AppLanguage.text(R.string.play_no_preview), color = TextSecondary, fontSize = 12.sp)
-                    } else selectedSave.thumbnailPath.let { path ->
-                        AsyncImage(
-                            model = ImageRequest.Builder(context).data(File(path))
-                                .memoryCacheKey("$path:${selectedSave.timestamp}").build(),
-                            contentDescription = AppLanguage.text(R.string.play_save_preview),
-                            modifier = Modifier.fillMaxWidth().height(120.dp)
-                                .clip(RoundedCornerShape(12.dp)).background(Color.Black)
-                        )
-                    }
-                    Text(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(selectedSave.timestamp)),
-                        color = TextSecondary, fontSize = 12.sp)
-                } else {
-                    Text(AppLanguage.text(R.string.play_empty_slot), color = TextSecondary, fontSize = 12.sp)
-                }
-                previousTimestamp?.let { timestamp ->
-                    Text(AppLanguage.text(R.string.save_previous_time,
-                        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(timestamp))),
-                        color = TextSecondary, fontSize = 12.sp)
-                    FocusableButton(
-                        text = AppLanguage.text(R.string.save_load_previous),
-                        enabled = !menuBusy,
-                        onClick = {
-                            runMenuOperation {
-                                val ok = app.emulatorSession.loadManualState(selectedSaveSlot, previous = true)
-                                if (ok) {
-                                    allowDiscard = false
-                                    showPauseMenu = false
-                                    app.inputManager.setMenuIntercept(false)
-                                    app.emulatorSession.resume()
-                                } else pauseStatusText = AppLanguage.text(R.string.ui_load_failed_empty_slot_or_incompatible_version)
-                            }
-                        }
-                    )
-                }
-                if (totalDiscs > 1) {
-                    Text(AppLanguage.text(R.string.ui_change_disc), color = TextSecondary)
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        (0 until totalDiscs).forEach { disc ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                             FocusableButton(
-                                text = AppLanguage.text(R.string.ui_disc_value, disc + 1),
-                                isPrimary = disc == currentDiscIndex,
+                                text = AppLanguage.text(R.string.ui_back_to_library),
+                                isPrimary = true,
+                                modifier = Modifier.focusRequester(failedBackFocusRequester),
+                                enabled = !menuBusy,
+                                onClick = { exitFromPlayer(forceDiscard = true) }
+                            )
+                            FocusableButton(
+                                text = AppLanguage.text(R.string.ui_retry),
                                 enabled = !menuBusy,
                                 onClick = {
                                     runMenuOperation {
-                                        val ok = app.emulatorSession.setDiskIndex(disc)
-                                        if (ok) currentDiscIndex = disc
-                                        pauseStatusText = if (ok) AppLanguage.text(R.string.ui_switched_to_disc_value, disc + 1)
-                                            else AppLanguage.text(R.string.ui_unable_to_change_disc)
+                                        app.emulatorSession.startGame(game, autoLoadResumeState = false)
                                     }
                                 }
                             )
@@ -718,91 +612,234 @@ fun PlayerScreen(
                     }
                 }
             }
-            val saveLoadActions: @Composable RowScope.() -> Unit = {
-                FocusableButton(
-                    text = AppLanguage.text(R.string.polish_save_short),
-                    modifier = Modifier.weight(1f),
-                    enabled = !menuBusy && selectedSaveSlot in 1..5,
-                    onClick = {
-                        if (selectedSave != null) pendingOverwriteSlot = selectedSaveSlot else saveSlot(selectedSaveSlot)
-                    }
-                )
-                FocusableButton(
-                    text = AppLanguage.text(R.string.polish_load_short),
-                    modifier = Modifier.weight(1f),
-                    enabled = !menuBusy && selectedSave != null && selectedSave in compatibleSaves,
-                    onClick = {
-                        runMenuOperation {
-                            val ok = app.emulatorSession.loadManualState(selectedSaveSlot)
-                            if (ok) {
-                                allowDiscard = false
+            else -> {}
+        }
+
+        // 暫停選單 (Quick Menu)：主機側邊覆蓋抽屜，實作於 PauseQuickMenu.kt
+        if (showPauseMenu && (sessionState is EmulationSessionState.Running || sessionState is EmulationSessionState.Paused)) {
+            val selectedSave = remember(availableSaves, core?.coreId, selectedSaveSlot) {
+                availableSaves.firstOrNull { it.coreId == core?.coreId && it.slotIndex == selectedSaveSlot }
+            }
+            val previousTimestamp by produceState<Long?>(null, selectedSave, core?.version) {
+                value = null
+                selectedSave?.let { value = app.saveRepository.previousStateTimestamp(it.filePath, core?.version ?: "") }
+            }
+            PauseQuickMenu(
+                game = game,
+                core = core,
+                isTvDevice = isTvDevice,
+                pausePage = pausePage,
+                onPausePageChange = { pausePage = it },
+                selectedSaveSlot = selectedSaveSlot,
+                onSelectSaveSlot = { selectedSaveSlot = it },
+                availableSaves = availableSaves,
+                compatibleSaves = compatibleSaves,
+                previousTimestamp = previousTimestamp,
+                gameAspect = gameAspect,
+                gameFilter = gameFilter,
+                gameShader = gameShader,
+                resolutionScale = resolutionScale,
+                audioVolume = audioVolume,
+                playbackSpeed = playbackSpeed,
+                muteFastForward = muteFastForward,
+                frameSkip = frameSkip,
+                supportsRewind = app.emulatorSession.supportsRewind(game.platform),
+                rewindEnabled = rewindEnabled,
+                rewindReady = rewindReady,
+                nesReduceSlowdown = nesReduceSlowdown,
+                cheats = cheats,
+                totalDiscs = totalDiscs,
+                currentDiscIndex = currentDiscIndex,
+                menuBusy = menuBusy,
+                pauseStatusText = pauseStatusText,
+                allowDiscard = allowDiscard,
+                resumeFocusRequester = resumeFocusRequester,
+                subPageBackFocusRequester = subPageBackFocusRequester,
+                onResume = { resumeAndClosePauseMenu() },
+                onSaveAndReturn = {
+                    if (!menuBusy) {
+                        runMenuOperation(saving = true) {
+                            val success = saveWithPreview(0, stop = true)
+                            allowDiscard = !success
+                            if (success) {
                                 showPauseMenu = false
-                                app.inputManager.setMenuIntercept(false)
-                                app.emulatorSession.resume()
-                            } else {
-                                pauseStatusText = AppLanguage.text(R.string.ui_load_failed_empty_slot_or_incompatible_version)
+                                onExitGame()
                             }
                         }
                     }
-                )
-            }
-            val detailActions: @Composable ColumnScope.() -> Unit = {
-                TabRow(selectedTabIndex = pauseSection, containerColor = BgDark, contentColor = AladdinGold) {
-                    listOf(R.string.polish_saves, R.string.opt_game_options).forEachIndexed { index, label ->
-                        Tab(selected = pauseSection == index, enabled = !menuBusy,
-                            onClick = { pauseSection = index }, text = { Text(AppLanguage.text(label)) })
-                    }
-                }
-                Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (pauseSection == 0) stateActions() else speedActions()
-                }
-                if (pauseSection == 0) {
-                    Text(AppLanguage.text(R.string.play_selected_slot, selectedSaveSlot), color = TextPrimary, fontWeight = FontWeight.Bold)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), content = saveLoadActions)
-                }
-            }
-            BoxWithConstraints(
-                modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.72f)).safeDrawingPadding(),
-                contentAlignment = Alignment.Center
-            ) {
-                val twoColumns = maxWidth > maxHeight
-                Column(
-                    modifier = Modifier
-                        .widthIn(max = if (twoColumns) 1000.dp else 480.dp)
-                        .then(if (isTvDevice) Modifier.fillMaxWidth(0.92f) else Modifier)
-                        .fillMaxHeight(if (isTvDevice) 0.88f else 0.94f)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(CardDark)
-                        .padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        AppLanguage.text(R.string.ui_paused_value, game.title),
-                        color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis
-                    )
-                    HorizontalDivider(color = DividerDark)
-                    if (menuBusy) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                        Text(AppLanguage.text(R.string.ux_processing), color = TextSecondary, fontSize = 12.sp)
-                    } else if (pauseStatusText.isNotEmpty()) {
-                        Text(pauseStatusText, color = if (allowDiscard) AccentRed else TextSecondary, fontSize = 12.sp)
-                    }
-                    if (twoColumns) {
-                        Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                            Column(Modifier.weight(if (isTvDevice) 0.8f else 1f).fillMaxHeight().verticalScroll(rememberScrollState()),
-                                verticalArrangement = Arrangement.spacedBy(8.dp), content = primaryActions)
-                            Column(Modifier.weight(1.3f).fillMaxHeight(),
-                                verticalArrangement = Arrangement.spacedBy(8.dp), content = detailActions)
+                },
+                onRequestReset = { pendingResetConfirm = true },
+                onLeaveWithoutSaving = { exitFromPlayer(forceDiscard = true) },
+                onSaveSlot = { slot -> saveSlot(slot) },
+                onRequestOverwrite = { slot -> pendingOverwriteSlot = slot },
+                onLoadSlot = { slot, previous ->
+                    runMenuOperation {
+                        val ok = app.emulatorSession.loadManualState(slot, previous = previous)
+                        if (ok) {
+                            allowDiscard = false
+                            resumeAndClosePauseMenu()
+                        } else {
+                            pauseStatusText = AppLanguage.text(R.string.ui_load_failed_empty_slot_or_incompatible_version)
                         }
-                    } else {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp), content = detailActions)
-                        HorizontalDivider()
-                        primaryActions()
                     }
+                },
+                onSelectDisc = { disc ->
+                    runMenuOperation {
+                        val ok = app.emulatorSession.setDiskIndex(disc)
+                        if (ok) {
+                            val actual = app.emulatorSession.getCurrentDiskIndex()
+                            currentDiscIndex = if (actual >= 0) actual else disc
+                        }
+                        pauseStatusText = if (ok) AppLanguage.text(R.string.ui_switched_to_disc_value, disc + 1)
+                        else AppLanguage.text(R.string.ui_unable_to_change_disc)
+                    }
+                },
+                onSelectAspectRatio = { index ->
+                    runMenuOperation {
+                        app.settingsRepository.setGameVideo(game.id, index, gameFilter)
+                        app.emulatorSession.setAspectRatioMode(index)
+                    }
+                },
+                onToggleFilter = { value ->
+                    runMenuOperation {
+                        app.settingsRepository.setGameVideo(game.id, gameAspect, value)
+                        app.emulatorSession.setFilterMode(value)
+                    }
+                },
+                onSelectShader = { mode ->
+                    runMenuOperation {
+                        app.settingsRepository.setGameShaderMode(game.id, mode)
+                        app.emulatorSession.setShaderMode(mode)
+                    }
+                },
+                onSelectResolutionScale = { scale ->
+                    runMenuOperation {
+                        app.settingsRepository.setGameResolutionScale(game.id, scale)
+                        app.emulatorSession.setInternalResolution(game.platform, scale)
+                    }
+                },
+                onChangeVolume = { next ->
+                    app.emulatorSession.setAudioVolume(next)
+                    coroutineScope.launch {
+                        app.settingsRepository.setAudioVolume(next)
+                    }
+                },
+                onEditControls = {
+                    app.inputManager.releaseAllInputs()
+                    draftLayout = savedLayout
+                    editingControls = true
+                },
+                onResetControls = {
+                    runMenuOperation {
+                        app.settingsRepository.resetControlLayout(game.platform, landscape, game.id)
+                    }
+                },
+                onSelectSpeed = { speed ->
+                    runMenuOperation {
+                        app.settingsRepository.setGameSpeed(game.id, speed)
+                        app.emulatorSession.setPlaybackSpeed(speed)
+                    }
+                },
+                onToggleMuteFastForward = { enabled ->
+                    runMenuOperation {
+                        app.settingsRepository.setMuteFastForward(enabled)
+                        app.emulatorSession.setMuteFastForward(enabled)
+                    }
+                },
+                onToggleFrameSkip = { value ->
+                    runMenuOperation {
+                        app.settingsRepository.setFrameSkip(game.id, value)
+                        app.emulatorSession.setFrameSkip(value)
+                    }
+                },
+                onToggleRewind = { value ->
+                    runMenuOperation {
+                        app.settingsRepository.setRewindEnabled(game.id, value)
+                        app.emulatorSession.configureRewind(value)
+                    }
+                },
+                onTriggerRewind = { quickAction(2) },
+                onToggleNesReduceSlowdown = { enabled ->
+                    runMenuOperation {
+                        if (app.emulatorSession.setNesReduceSlowdown(game.id, enabled)) {
+                            app.settingsRepository.setNesReduceSlowdown(game.id, enabled)
+                        }
+                    }
+                },
+                onRequestAddCheat = {
+                    newCheatName = ""
+                    newCheatCode = ""
+                    showAddCheatDialog = true
+                },
+                onRequestImportCheats = {
+                    if (!hasSystemDocumentPicker(context, Intent.ACTION_OPEN_DOCUMENT, "*/*")) {
+                        pauseStatusText = AppLanguage.text(R.string.tv_file_picker_unavailable)
+                    } else {
+                        try {
+                            importCheatLauncher.launch(arrayOf("*/*"))
+                        } catch (_: ActivityNotFoundException) {
+                            pauseStatusText = AppLanguage.text(R.string.tv_file_picker_unavailable)
+                        }
+                    }
+                },
+                onToggleCheat = { id ->
+                    val updated = cheats.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
+                    updateCheats(updated)
+                },
+                onDeleteCheat = { id ->
+                    val updated = cheats.filterNot { it.id == id }
+                    updateCheats(updated)
                 }
-            }
+            )
+        }
+        if (showAddCheatDialog) {
+            AlertDialog(
+                onDismissRequest = { showAddCheatDialog = false },
+                title = { Text(AppLanguage.text(R.string.opt_cheat_add)) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = newCheatName,
+                            onValueChange = { newCheatName = it },
+                            singleLine = true,
+                            label = { Text(AppLanguage.text(R.string.opt_cheat_name)) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = newCheatCode,
+                            onValueChange = { newCheatCode = it },
+                            singleLine = true,
+                            label = { Text(AppLanguage.text(R.string.opt_cheat_code)) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                },
+                confirmButton = {
+                    FocusableButton(
+                        text = AppLanguage.text(R.string.polish_save_short),
+                        isPrimary = true,
+                        enabled = newCheatCode.isNotBlank(),
+                        onClick = {
+                            val trimmedCode = newCheatCode.trim()
+                            val trimmedName = newCheatName.trim().ifBlank { trimmedCode.take(24) }
+                            val entry = CheatEntry(
+                                id = UUID.randomUUID().toString(),
+                                name = trimmedName,
+                                code = trimmedCode,
+                                enabled = true
+                            )
+                            showAddCheatDialog = false
+                            updateCheats(cheats + entry, AppLanguage.text(R.string.opt_cheat_saved))
+                        }
+                    )
+                },
+                dismissButton = {
+                    FocusableButton(
+                        text = AppLanguage.text(R.string.ux_cancel),
+                        onClick = { showAddCheatDialog = false }
+                    )
+                }
+            )
         }
         pendingOverwriteSlot?.let { slot ->
             AlertDialog(
@@ -810,12 +847,44 @@ fun PlayerScreen(
                 title = { Text(AppLanguage.text(R.string.polish_overwrite_title, slot)) },
                 text = { Text(AppLanguage.text(R.string.polish_overwrite_warning)) },
                 confirmButton = {
-                    TextButton(onClick = { pendingOverwriteSlot = null; saveSlot(slot) }) {
-                        Text(AppLanguage.text(R.string.polish_overwrite))
-                    }
+                    FocusableButton(
+                        text = AppLanguage.text(R.string.polish_overwrite),
+                        isPrimary = true,
+                        onClick = { pendingOverwriteSlot = null; saveSlot(slot) }
+                    )
                 },
                 dismissButton = {
-                    TextButton(onClick = { pendingOverwriteSlot = null }) { Text(AppLanguage.text(R.string.ux_cancel)) }
+                    FocusableButton(
+                        text = AppLanguage.text(R.string.ux_cancel),
+                        onClick = { pendingOverwriteSlot = null }
+                    )
+                }
+            )
+        }
+        if (pendingResetConfirm) {
+            AlertDialog(
+                onDismissRequest = { pendingResetConfirm = false },
+                title = { Text(AppLanguage.text(R.string.ui_restart)) },
+                text = { Text(AppLanguage.text(R.string.polish_restart_warning)) },
+                confirmButton = {
+                    FocusableButton(
+                        text = AppLanguage.text(R.string.ui_restart),
+                        isPrimary = true,
+                        onClick = {
+                            pendingResetConfirm = false
+                            runMenuOperation {
+                                if (app.emulatorSession.reset()) {
+                                    resumeAndClosePauseMenu()
+                                }
+                            }
+                        }
+                    )
+                },
+                dismissButton = {
+                    FocusableButton(
+                        text = AppLanguage.text(R.string.ux_cancel),
+                        onClick = { pendingResetConfirm = false }
+                    )
                 }
             )
         }
@@ -839,37 +908,69 @@ fun PlayerScreen(
                 title = { Text(AppLanguage.text(R.string.play_resume_title)) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(AppLanguage.text(R.string.play_resume_message,
-                            DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(resumeTimestamp))))
+                        Text(AppLanguage.text(R.string.play_resume_message, formatShortTimestamp(resumeTimestamp)))
                         if (menuBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
                         if (pauseStatusText.isNotEmpty()) Text(pauseStatusText, color = AccentRed)
                     }
                 },
                 confirmButton = {
-                    TextButton(enabled = !menuBusy, onClick = {
-                        runMenuOperation {
-                            app.emulatorSession.startGame(game, autoLoadResumeState = true)
-                            showResumePrompt = false
-                            app.inputManager.setMenuIntercept(false)
+                    FocusableButton(
+                        text = AppLanguage.text(R.string.ui_resume_game),
+                        isPrimary = true,
+                        enabled = !menuBusy,
+                        onClick = {
+                            runMenuOperation {
+                                showResumePrompt = false
+                                app.emulatorSession.startGame(game, autoLoadResumeState = true)
+                            }
                         }
-                    }) { Text(AppLanguage.text(R.string.ui_resume_game)) }
+                    )
                 },
                 dismissButton = {
-                    Column {
-                        TextButton(enabled = !menuBusy, onClick = {
-                            runMenuOperation {
-                                app.emulatorSession.startGame(game, autoLoadResumeState = false)
-                                showResumePrompt = false
-                                app.inputManager.setMenuIntercept(false)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FocusableButton(
+                            text = AppLanguage.text(R.string.ui_back_to_library),
+                            enabled = !menuBusy,
+                            onClick = onExitGame
+                        )
+                        FocusableButton(
+                            text = AppLanguage.text(R.string.ui_restart),
+                            enabled = !menuBusy,
+                            onClick = {
+                                runMenuOperation {
+                                    showResumePrompt = false
+                                    app.emulatorSession.startGame(game, autoLoadResumeState = false)
+                                }
                             }
-                        }) { Text(AppLanguage.text(R.string.ui_restart)) }
-                        TextButton(enabled = !menuBusy, onClick = onExitGame) {
-                            Text(AppLanguage.text(R.string.ui_back_to_library))
-                        }
+                        )
                     }
                 }
             )
         }
+    }
+}
+
+
+@Composable
+private fun FpsHudOverlay(
+    performanceFlow: StateFlow<EmulatorSession.Performance>,
+    modifier: Modifier = Modifier
+) {
+    val performance by performanceFlow.collectAsState()
+    Box(
+        modifier = modifier
+            .padding(16.dp)
+            .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(4.dp))
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+    ) {
+        Text(
+            text = "FPS: ${"%.1f".format(performance.fps)} / ${"%.1f".format(performance.targetFps)}" +
+                "\n${"%.1f".format(performance.frameMs)} ms · ${AppLanguage.text(R.string.opt_late_frames, performance.lateFrames)}" +
+                "\nAudio: ${performance.audioUnderruns} / ${performance.outputUnderruns}",
+            fontSize = 12.sp,
+            color = AccentGreen,
+            fontWeight = FontWeight.Bold
+        )
     }
 }
 
@@ -888,14 +989,19 @@ private suspend fun captureSavePreview(surface: SurfaceView?, directory: File): 
         }
         if (result != PixelCopy.SUCCESS) return null
         return withContext(Dispatchers.IO) {
-            directory.mkdirs()
-            val file = File.createTempFile("state_", ".png", directory)
+            val cropped = cropBlackBorders(bitmap)
             try {
-                val written = file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
-                if (written) file.absolutePath else { file.delete(); null }
-            } catch (_: java.io.IOException) {
-                file.delete()
-                null
+                directory.mkdirs()
+                val file = File.createTempFile("state_", ".png", directory)
+                try {
+                    val written = file.outputStream().use { cropped.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                    if (written) file.absolutePath else { file.delete(); null }
+                } catch (_: java.io.IOException) {
+                    file.delete()
+                    null
+                }
+            } finally {
+                if (cropped !== bitmap) cropped.recycle()
             }
         }
     } catch (_: java.io.IOException) {
@@ -903,4 +1009,38 @@ private suspend fun captureSavePreview(surface: SurfaceView?, directory: File): 
     } finally {
         bitmap.recycle()
     }
+}
+
+private fun cropBlackBorders(source: Bitmap): Bitmap {
+    val width = source.width
+    val height = source.height
+    if (width < 16 || height < 16) return source
+    val pixels = IntArray(width * height)
+    source.getPixels(pixels, 0, width, 0, 0, width, height)
+
+    fun isDark(pixel: Int): Boolean {
+        val r = (pixel shr 16) and 0xFF
+        val g = (pixel shr 8) and 0xFF
+        val b = pixel and 0xFF
+        return r <= 8 && g <= 8 && b <= 8
+    }
+
+    var left = 0
+    while (left < width && (0 until height).all { y -> isDark(pixels[y * width + left]) }) left++
+    if (left >= width) return source
+
+    var right = width - 1
+    while (right > left && (0 until height).all { y -> isDark(pixels[y * width + right]) }) right--
+
+    var top = 0
+    while (top < height && (left..right).all { x -> isDark(pixels[top * width + x]) }) top++
+
+    var bottom = height - 1
+    while (bottom > top && (left..right).all { x -> isDark(pixels[bottom * width + x]) }) bottom--
+
+    val cropWidth = right - left + 1
+    val cropHeight = bottom - top + 1
+    if (cropWidth == width && cropHeight == height) return source
+    if (cropWidth < width / 4 || cropHeight < height / 4) return source
+    return Bitmap.createBitmap(source, left, top, cropWidth, cropHeight)
 }

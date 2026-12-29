@@ -64,7 +64,7 @@ private val driveTitlePattern = Regex(
     RegexOption.IGNORE_CASE
 )
 private val driveApkVersionPattern = Regex(
-    """(?<![\d.])v?(\d{1,4}(?:\.\d{1,4}){1,3})(?![\d.])""",
+    """(?<![\d.])v?(\d{1,4}(?:\.\d{1,4}){1,3})(?!(?:\d|\.\d))""",
     RegexOption.IGNORE_CASE
 )
 private val hiddenInputPattern = Regex(
@@ -77,16 +77,16 @@ private val formActionPattern = Regex(
 )
 private val confirmParamPattern = Regex("""confirm=([0-9A-Za-z_-]+)""")
 
-private enum class UpdateSource { APKPURE, GOOGLE_DRIVE }
+internal enum class UpdateSource { APKPURE, GOOGLE_DRIVE }
 
-private data class UpdateCandidate(
+internal data class UpdateCandidate(
     val version: String,
     val source: UpdateSource,
     val url: String,
     val fileId: String? = null
 )
 
-private fun isNewer(remote: String, installed: String): Boolean {
+internal fun isNewer(remote: String, installed: String): Boolean {
     if (!versionPattern.matches(remote) || !versionPattern.matches(installed)) return false
     val latest = remote.split('.').map(String::toInt)
     val current = installed.split('.').map(String::toInt)
@@ -97,7 +97,7 @@ private fun isNewer(remote: String, installed: String): Boolean {
     return false
 }
 
-private fun isAllowedDriveDownloadHost(host: String): Boolean {
+internal fun isAllowedDriveDownloadHost(host: String): Boolean {
     val lower = host.lowercase()
     return lower == "drive.google.com" ||
         lower == "drive.usercontent.google.com" ||
@@ -134,7 +134,7 @@ private fun fetchLatestVersion(): String {
     }
 }
 
-private fun parseDriveFolder(html: String): UpdateCandidate? {
+internal fun parseDriveFolder(html: String): UpdateCandidate? {
     var best: UpdateCandidate? = null
     val chunks = html.split("""id="entry-""")
     for (i in 1 until chunks.size) {
@@ -392,7 +392,8 @@ private fun openUrlInBrowser(context: Context, url: String) {
     }
 }
 
-private fun formatMegabytes(bytes: Long): String = String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+private fun formatMegabytes(bytes: Long): String =
+    String.format(java.util.Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
 
 @Composable
 internal fun AppUpdateCheck(manual: Boolean = false, showAutomaticPrompt: Boolean = false) {

@@ -40,12 +40,16 @@ public:
     void runFrame();
     void reset();
     void setNesOverclocking(bool enabled);
+    void setInternalResolution(bool ps1Enhanced, int pspScale);
 
     bool serializeState(std::vector<uint8_t>& outBuffer);
     bool unserializeState(const std::vector<uint8_t>& inBuffer);
 
     bool getSramData(std::vector<uint8_t>& outSram);
     bool setSramData(const std::vector<uint8_t>& inSram);
+
+    void resetCheats();
+    bool setCheat(unsigned index, bool enabled, const std::string& code);
 
     // Directories
     void setSystemDirectory(const std::string& path) { mSystemDir = path; }
@@ -60,10 +64,16 @@ public:
     // Disk control for PS1 multi-disc
     bool setDiskIndex(unsigned index);
     unsigned getDiskCount() const;
+    int getCurrentDiskIndex() const;
 
 private:
     CoreBridge();
     ~CoreBridge();
+
+    void clearDiskCallbacksLocked();
+    void clearCoreSymbolsLocked();
+    void unloadGameLocked();
+    void unloadCoreLocked();
 
     static bool envCallback(unsigned cmd, void* data);
     static void videoCallback(const void* data, unsigned width, unsigned height, size_t pitch);
@@ -73,9 +83,12 @@ private:
     static int16_t inputStateCallback(unsigned port, unsigned device, unsigned index, unsigned id);
 
     void* mCoreHandle = nullptr;
+    bool mCoreInitialized = false;
     bool mGameLoaded = false;
-    std::mutex mSessionMutex;
+    mutable std::mutex mSessionMutex;
     std::atomic<bool> mNesOverclocking{false};
+    std::atomic<bool> mPs1EnhancedRes{false};
+    std::atomic<int> mPspResolutionScale{1};
     std::atomic<bool> mCoreOptionsUpdated{false};
 
     std::string mSystemDir;
@@ -111,6 +124,8 @@ private:
     retro_unload_game_t m_retro_unload_game = nullptr;
     retro_get_memory_data_t m_retro_get_memory_data = nullptr;
     retro_get_memory_size_t m_retro_get_memory_size = nullptr;
+    retro_cheat_reset_t m_retro_cheat_reset = nullptr;
+    retro_cheat_set_t m_retro_cheat_set = nullptr;
 };
 
 #endif

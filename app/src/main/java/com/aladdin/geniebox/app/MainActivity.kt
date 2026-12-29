@@ -173,8 +173,11 @@ class MainActivity : ComponentActivity() {
                     }
                     when (targetDestination) {
                         is AppDestination.Player -> app.inputManager.setInputMode(
-                            if (app.emulatorSession.sessionState.value is EmulationSessionState.Paused)
-                                InputMode.PAUSE_MENU else InputMode.IN_GAME
+                            when (app.emulatorSession.sessionState.value) {
+                                is EmulationSessionState.Running -> InputMode.IN_GAME
+                                is EmulationSessionState.Paused -> InputMode.PAUSE_MENU
+                                else -> InputMode.UI_NAVIGATION
+                            }
                         )
                         else -> app.inputManager.setInputMode(InputMode.UI_NAVIGATION)
                     }

@@ -144,6 +144,8 @@ fun ConsoleNavItem(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     icon: ImageVector? = null,
+    iconRes: Int? = null,
+    iconTint: Color? = null,
     dotColor: Color? = null,
     badge: String? = null,
     compact: Boolean = false
@@ -192,6 +194,13 @@ fun ConsoleNavItem(
                 imageVector = icon,
                 contentDescription = null,
                 tint = fgColor,
+                modifier = Modifier.size(18.dp)
+            )
+        } else if (iconRes != null) {
+            Icon(
+                painter = androidx.compose.ui.res.painterResource(iconRes),
+                contentDescription = null,
+                tint = if (isFocused) scheme.onPrimary else (iconTint ?: fgColor),
                 modifier = Modifier.size(18.dp)
             )
         } else if (dotColor != null) {
@@ -287,6 +296,50 @@ fun ConsoleKeyHint(
             text = actionLabel,
             style = MaterialTheme.typography.labelMedium,
             color = TextSecondary
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ConsoleVolumeControls(
+    volume: Float,
+    enabled: Boolean = true,
+    onVolumeChange: (Float) -> Unit
+) {
+    val percent = kotlin.math.round(volume.coerceIn(0f, 1f) * 100f).toInt()
+    val isMuted = percent <= 0
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        FocusableButton(
+            text = "-10%",
+            enabled = enabled,
+            onClick = { onVolumeChange(((percent - 10).coerceAtLeast(0)) / 100f) }
+        )
+        Text(
+            text = "$percent%",
+            style = MaterialTheme.typography.titleMedium,
+            color = TextPrimary,
+            modifier = Modifier
+                .align(Alignment.CenterVertically)
+                .widthIn(min = 52.dp)
+        )
+        FocusableButton(
+            text = "+10%",
+            enabled = enabled,
+            onClick = { onVolumeChange(((percent + 10).coerceAtMost(100)) / 100f) }
+        )
+        FocusableButton(
+            text = com.aladdin.geniebox.app.AppLanguage.text(
+                if (isMuted) com.aladdin.geniebox.R.string.opt_unmute
+                else com.aladdin.geniebox.R.string.opt_mute
+            ),
+            isPrimary = isMuted,
+            enabled = enabled,
+            onClick = { onVolumeChange(if (isMuted) 1f else 0f) }
         )
     }
 }

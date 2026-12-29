@@ -31,6 +31,7 @@ public:
     void setPixelFormat(retro_pixel_format fmt);
     void setGeometry(unsigned baseW, unsigned baseH, unsigned maxW, unsigned maxH, float aspect);
     void setFilterMode(bool bilinear);
+    void setShaderMode(int mode);
     void setAspectRatioMode(AspectRatioMode mode);
 
     void updateSoftwareFrame(const void* data, unsigned width, unsigned height, size_t pitch);
@@ -72,6 +73,8 @@ private:
     GLuint mPositionHandle = 0;
     GLuint mTexCoordHandle = 0;
     GLuint mSamplerHandle = 0;
+    GLint mShaderModeHandle = -1;
+    GLint mTextureSizeHandle = -1;
 
     // Hardware FBO
     GLuint mHwFbo = 0;
@@ -87,6 +90,8 @@ private:
     float mTargetFps = 60.0f;
 
     bool mBilinear = false;
+    bool mFilterDirty = false;
+    int mShaderMode = 0; // 0: Off, 1: CRT Scanlines, 2: LCD Grid
     AspectRatioMode mAspectMode = AspectRatioMode::Original;
 
     // Staging pixel buffer for conversion / pitch handling

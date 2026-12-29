@@ -22,7 +22,7 @@ val ConsolePaper = Color(0xFFECEEF1)
 val ConsoleRailLight = Color(0xFFE2E5EA)
 val ConsoleSurfaceLight = Color(0xFFFFFFFF)
 val ConsoleSurfaceVariantLight = Color(0xFFDFE3E9)
-val ConsoleAccentLight = Color(0xFF00897B)
+val ConsoleAccentLight = Color(0xFF007367)
 val ConsoleTextLight = Color(0xFF1A1C20)
 val ConsoleTextMutedLight = Color(0xFF5D6370)
 val ConsoleOutlineLight = Color(0xFFCFD4DC)
@@ -48,8 +48,10 @@ val TextTertiary: Color
 val DividerDark: Color
     @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.outline
 
-val AccentRed = Color(0xFFE04848)
-val AccentGreen = Color(0xFF2FA36B)
+val AccentRed: Color
+    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.error
+val AccentGreen: Color
+    @Composable @ReadOnlyComposable get() = MaterialTheme.colorScheme.tertiary
 val AccentBlue = Color(0xFF3B82C4)
 
 // 主機硬體識別色（實色、低霓虹感）

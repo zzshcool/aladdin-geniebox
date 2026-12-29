@@ -10,10 +10,13 @@ import android.net.Uri
 import android.util.Log
 import android.view.Surface
 import androidx.documentfile.provider.DocumentFile
+import com.aladdin.geniebox.data.repository.CheatEntry
+import com.aladdin.geniebox.data.repository.CheatRepository
 import com.aladdin.geniebox.data.repository.GameRepository
 import com.aladdin.geniebox.data.repository.RomSourceRepository
 import com.aladdin.geniebox.data.repository.SaveRepository
 import com.aladdin.geniebox.data.repository.SettingsRepository
+import com.aladdin.geniebox.data.repository.SramLoadResult
 import com.aladdin.geniebox.data.storage.SafBridge
 import com.aladdin.geniebox.data.storage.StorageManager
 import com.aladdin.geniebox.domain.model.EmulationSessionState
@@ -25,7 +28,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -48,7 +50,8 @@ class EmulatorSession(
     private val saveRepository: SaveRepository,
     private val gameRepository: GameRepository,
     private val romSourceRepository: RomSourceRepository,
-    private val settings: SettingsRepository = SettingsRepository(context)
+    private val settings: SettingsRepository = SettingsRepository(context),
+    private val cheatRepository: CheatRepository? = null
 ) {
     companion object {
         private const val TAG = "EmulatorSession"
@@ -61,10 +64,19 @@ class EmulatorSession(
     val playbackSpeed: StateFlow<Float> = _playbackSpeed.asStateFlow()
     private val _muteFastForward = MutableStateFlow(true)
     val muteFastForward: StateFlow<Boolean> = _muteFastForward.asStateFlow()
+    private val _audioVolume = MutableStateFlow(1f)
+    val audioVolume: StateFlow<Float> = _audioVolume.asStateFlow()
     private val _nesReduceSlowdown = MutableStateFlow(false)
     val nesReduceSlowdown: StateFlow<Boolean> = _nesReduceSlowdown.asStateFlow()
-    data class Performance(val frameMs: Float = 0f, val lateFrames: Int = 0, val presentedFps: Float = 0f,
-        val targetFps: Float = 60f, val outputUnderruns: Int = 0)
+    data class Performance(
+        val fps: Float = 0f,
+        val frameMs: Float = 0f,
+        val lateFrames: Int = 0,
+        val presentedFps: Float = 0f,
+        val targetFps: Float = 60f,
+        val audioUnderruns: Long = 0L,
+        val outputUnderruns: Int = 0
+    )
     private val _performance = MutableStateFlow(Performance())
     val performance = _performance.asStateFlow()
     private val _rewindReady = MutableStateFlow(false)
@@ -113,6 +125,14 @@ class EmulatorSession(
         _muteFastForward.value = enabled
     }
 
+    fun setAudioVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        _audioVolume.value = clamped
+        audioTrack?.let { track ->
+            runCatching { track.setVolume(clamped) }
+        }
+    }
+
     fun setPlaybackSpeed(speed: Float) {
         require(speed in SettingsRepository.GAME_SPEEDS)
         _playbackSpeed.value = speed
@@ -137,13 +157,60 @@ class EmulatorSession(
 
     private var emulationJob: Job? = null
     private var audioJob: Job? = null
-    private var audioTrack: AudioTrack? = null
+    @Volatile private var audioTrack: AudioTrack? = null
 
     @Volatile private var isRunning = false
     @Volatile private var isPaused = false
     @Volatile private var currentGame: Game? = null
     @Volatile private var isForeground = true
+    @Volatile private var sramWriteProtected = false
+    private val playTimeLock = Any()
+    private var playSegmentStartMs = 0L
+    private var accumulatedPlayMs = 0L
     val activeGame: Game? get() = currentGame
+
+    private fun markPlaySegmentStart() {
+        synchronized(playTimeLock) {
+            if (playSegmentStartMs == 0L) {
+                playSegmentStartMs = android.os.SystemClock.elapsedRealtime()
+            }
+        }
+    }
+
+    private fun markPlaySegmentStop() {
+        synchronized(playTimeLock) {
+            if (playSegmentStartMs > 0L) {
+                accumulatedPlayMs += (android.os.SystemClock.elapsedRealtime() - playSegmentStartMs).coerceAtLeast(0L)
+                playSegmentStartMs = 0L
+            }
+        }
+    }
+
+    private fun takePlayDurationSeconds(): Long = synchronized(playTimeLock) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (playSegmentStartMs > 0L) {
+            accumulatedPlayMs += (now - playSegmentStartMs).coerceAtLeast(0L)
+            playSegmentStartMs = if (isRunning && !isPaused) now else 0L
+        }
+        val seconds = accumulatedPlayMs / 1000L
+        accumulatedPlayMs %= 1000L
+        seconds
+    }
+
+    private fun resetPlayDuration() {
+        synchronized(playTimeLock) {
+            playSegmentStartMs = 0L
+            accumulatedPlayMs = 0L
+        }
+    }
+
+    private suspend fun flushPlayDuration(game: Game) {
+        val seconds = takePlayDurationSeconds()
+        if (seconds > 0L) {
+            val coreId = coreRegistry.cores[game.platform]?.coreId ?: "unknown"
+            gameRepository.addPlayDuration(game.id, coreId, seconds)
+        }
+    }
 
     suspend fun pauseActiveGame(gameId: String): Boolean = sessionMutex.withLock {
         if (!isRunning || currentGame?.id != gameId) return@withLock false
@@ -159,8 +226,7 @@ class EmulatorSession(
         isForeground = false
         pause()
         val gameId = currentGame?.id ?: return
-        if (_checkpointSaving.value) return
-        _checkpointSaving.value = true
+        if (!_checkpointSaving.compareAndSet(false, true)) return
         coroutineScope.launch {
             try {
                 sessionMutex.withLock {
@@ -175,7 +241,6 @@ class EmulatorSession(
             }
         }
     }
-    private var stagedFile: File? = null
 
     init {
         nativeEmulator.nativeInit(
@@ -185,8 +250,15 @@ class EmulatorSession(
         )
     }
 
-    suspend fun startGame(game: Game, autoLoadResumeState: Boolean = false) =
-        coroutineScope.async { startGameInternal(game, autoLoadResumeState) }.await()
+    suspend fun startGame(game: Game, autoLoadResumeState: Boolean = false) {
+        val job = coroutineScope.async { startGameInternal(game, autoLoadResumeState) }
+        try {
+            job.await()
+        } catch (e: CancellationException) {
+            job.cancel()
+            throw e
+        }
+    }
 
     private suspend fun startGameInternal(game: Game, autoLoadResumeState: Boolean) = sessionMutex.withLock {
         try {
@@ -206,252 +278,298 @@ class EmulatorSession(
         }
 
         _checkpointError.value = null
+        sramWriteProtected = false
+        resetPlayDuration()
         currentGame = game
         _sessionState.value = EmulationSessionState.Preparing(AppLanguage.text(R.string.ui_checking_the_core_and_device), 0.1f)
 
-        // 1. 檢查 ABI
-        if (!coreRegistry.isAbiSupported()) {
-            _sessionState.value = EmulationSessionState.Failed(
-                reason = FailureReason.UNSUPPORTED_ABI,
-                message = AppLanguage.text(R.string.ui_this_device_does_not_support_arm64_v8a_a)
-            )
-            return@withLock
-        }
-
-        // 2. 檢查核心產物
-        val coreFile = coreRegistry.getCoreLibraryFile(game.platform)
-        val desc = coreRegistry.cores[game.platform]
-        if (coreFile == null || desc == null) {
-            _sessionState.value = EmulationSessionState.Failed(
-                reason = FailureReason.MISSING_CORE,
-                message = AppLanguage.text(R.string.ui_missing_value_core_value_build_it_with_scripts, AppLanguage.platformName(game.platform), desc?.soFileName ?: AppLanguage.text(R.string.ui_unknown))
-            )
-            return@withLock
-        }
-
-        // 3. PS1 BIOS 狀態
-        if (game.platform == PlatformType.PS1 && !coreRegistry.checkPs1BiosAvailable()) {
-            Log.w(TAG, "PS1 real BIOS missing, HLE will be used with limited compatibility")
-        }
-
-        // 3.1 PSP Assets 狀態與部署保證 (R7-02, R8-01)
-        if (game.platform == PlatformType.PSP) {
-            _sessionState.value = EmulationSessionState.Preparing(AppLanguage.text(R.string.ui_preparing_psp_system_resources_and_fonts), 0.25f)
-            val success = storageManager.deployPpssppAssetsIfNeeded()
-            if (!success) {
+        try {
+            // 1. 檢查 ABI
+            if (!coreRegistry.isAbiSupported()) {
+                currentGame = null
                 _sessionState.value = EmulationSessionState.Failed(
-                    reason = FailureReason.UNKNOWN,
-                    message = AppLanguage.text(R.string.ui_unable_to_deploy_psp_resources_check_available_storage)
+                    reason = FailureReason.UNSUPPORTED_ABI,
+                    message = AppLanguage.text(R.string.ui_this_device_does_not_support_arm64_v8a_a)
                 )
                 return@withLock
             }
-        }
 
-        // 4. 準備 ROM Staging 檔案 (Finding 6, 7, 17)
-        _sessionState.value = EmulationSessionState.Preparing(AppLanguage.text(R.string.ui_preparing_the_game_rom), 0.4f)
-        val uri = Uri.parse(game.documentUri)
-        val fileName = File(game.relativePath).name
-        var stagingError: Int? = null
+            // 2. 檢查核心產物
+            val coreFile = coreRegistry.getCoreLibraryFile(game.platform)
+            val desc = coreRegistry.cores[game.platform]
+            if (coreFile == null || desc == null) {
+                currentGame = null
+                _sessionState.value = EmulationSessionState.Failed(
+                    reason = FailureReason.MISSING_CORE,
+                    message = AppLanguage.text(R.string.ui_missing_value_core_value_build_it_with_scripts, AppLanguage.platformName(game.platform), desc?.soFileName ?: AppLanguage.text(R.string.ui_unknown))
+                )
+                return@withLock
+            }
 
-        val staged = withContext(Dispatchers.IO) {
-            val ext = fileName.substringAfterLast('.', "").lowercase()
-            when {
-                // ZIP 格式 ROM：驗證並解壓單一 ROM
-                ext == "zip" || game.entryType == EntryType.ZIP -> {
-                    val allowedExts = game.platform.supportedExtensions.filter { it != "zip" }
-                    safBridge.extractSingleRomFromZip(game.id, uri, allowedExts) { stagingError = it }
-                }
-                // PS1 CUE 格式：從來源樹解析父目錄，一併複製同目錄參照的所有 BIN 軌道 (R2-04, R2-12)
-                ext == "cue" || game.entryType == EntryType.CUE_BIN -> {
-                    val source = romSourceRepository.getSource(game.sourceId)
-                    val parentDoc = if (source != null) {
-                        safBridge.resolveParentDirDoc(Uri.parse(source.treeUri), game.relativePath)
-                    } else null
+            // 3. PS1 BIOS 狀態
+            if (game.platform == PlatformType.PS1 && !coreRegistry.checkPs1BiosAvailable()) {
+                Log.w(TAG, "PS1 real BIOS missing, HLE will be used with limited compatibility")
+            }
 
-                    safBridge.stageCueWithBinFiles(
-                        gameId = game.id,
-                        cueUri = uri,
-                        cueFileName = fileName,
-                        parentDirDoc = parentDoc,
-                        sourceLastModified = game.lastModified,
-                        onProgress = { cur, total ->
-                            val p = if (total > 0) (cur.toFloat() / total.toFloat()) * 0.4f + 0.4f else 0.5f
-                            _sessionState.value = EmulationSessionState.Preparing(AppLanguage.text(R.string.ui_preparing_disc_tracks), p)
-                        }
+            // 3.1 PSP Assets 狀態與部署保證 (R7-02, R8-01)
+            if (game.platform == PlatformType.PSP) {
+                _sessionState.value = EmulationSessionState.Preparing(AppLanguage.text(R.string.ui_preparing_psp_system_resources_and_fonts), 0.25f)
+                val success = storageManager.deployPpssppAssetsIfNeeded()
+                if (!success) {
+                    currentGame = null
+                    _sessionState.value = EmulationSessionState.Failed(
+                        reason = FailureReason.UNKNOWN,
+                        message = AppLanguage.text(R.string.ui_unable_to_deploy_psp_resources_check_available_storage)
                     )
-                }
-                // PS1 M3U 多片格式：一併複製 M3U 及所引用的所有光碟 (R2-05, R2-12)
-                ext == "m3u" || game.entryType == EntryType.M3U_DISC_SET -> {
-                    val source = romSourceRepository.getSource(game.sourceId)
-                    val parentDoc = if (source != null) {
-                        safBridge.resolveParentDirDoc(Uri.parse(source.treeUri), game.relativePath)
-                    } else null
-
-                    safBridge.stageM3uWithDiscs(
-                        gameId = game.id,
-                        m3uUri = uri,
-                        m3uFileName = fileName,
-                        parentDirDoc = parentDoc,
-                        sourceLastModified = game.lastModified,
-                        onProgress = { cur, total ->
-                            val p = if (total > 0) (cur.toFloat() / total.toFloat()) * 0.4f + 0.4f else 0.5f
-                            _sessionState.value = EmulationSessionState.Preparing(AppLanguage.text(R.string.ui_preparing_the_multi_disc_game), p)
-                        }
-                    )
-                }
-                // 一般單檔 ROM (含 ISO, SFC, NES, GBA 等)
-                else -> {
-                    safBridge.stageFile(
-                        gameId = game.id,
-                        uri = uri,
-                        destFileName = fileName,
-                        expectedSizeBytes = game.sizeBytes,
-                        sourceLastModified = game.lastModified,
-                        onProgress = { cur, total ->
-                            val p = if (total > 0) (cur.toFloat() / total.toFloat()) * 0.4f + 0.4f else 0.5f
-                            _sessionState.value = EmulationSessionState.Preparing(AppLanguage.text(R.string.ui_preparing_game_files), p)
-                        }
-                    )
+                    return@withLock
                 }
             }
-        }
 
-        if (staged == null || !staged.exists()) {
-            _sessionState.value = EmulationSessionState.Failed(
-                reason = FailureReason.SOURCE_OFFLINE,
-                message = AppLanguage.text(stagingError ?: if (!storageManager.checkStorageAvailable())
-                    R.string.launch_storage_full else R.string.launch_source_unreadable)
-            )
-            return@withLock
-        }
-        stagedFile = staged
+            // 4. 準備 ROM Staging 檔案 (Finding 6, 7, 17)
+            _sessionState.value = EmulationSessionState.Preparing(AppLanguage.text(R.string.ui_preparing_the_game_rom), 0.4f)
+            val uri = Uri.parse(game.documentUri)
+            val fileName = File(game.relativePath).name
+            var stagingError: Int? = null
 
-        // 5. 載入動態庫與遊戲 (生命週期收斂於專用 emulationDispatcher，解決 R2-06)
-        _sessionState.value = EmulationSessionState.Loading(game.title)
-        val reduceNesSlowdown = game.platform == PlatformType.NES &&
-            settings.nesReduceSlowdown(game.id).first()
-        val (coreLoaded, gameLoaded) = withContext(emulationDispatcher) {
-            nativeEmulator.nativeSetNesOverclocking(reduceNesSlowdown)
-            _nesReduceSlowdown.value = reduceNesSlowdown
-            val cLoaded = nativeEmulator.nativeLoadCore(coreFile.absolutePath)
-            if (!cLoaded) return@withContext Pair(false, false)
+            val staged = withContext(Dispatchers.IO) {
+                val ext = fileName.substringAfterLast('.', "").lowercase()
+                when {
+                    // ZIP 格式 ROM：驗證並解壓單一 ROM
+                    ext == "zip" || game.entryType == EntryType.ZIP -> {
+                        val allowedExts = game.platform.supportedExtensions.filter { it != "zip" }
+                        safBridge.extractSingleRomFromZip(game.id, uri, allowedExts) { stagingError = it }
+                    }
+                    // PS1 CUE 格式：從來源樹解析父目錄，一併複製同目錄參照的所有 BIN 軌道 (R2-04, R2-12)
+                    ext == "cue" || game.entryType == EntryType.CUE_BIN -> {
+                        val source = romSourceRepository.getSource(game.sourceId)
+                        val parentDoc = if (source != null) {
+                            safBridge.resolveParentDirDoc(Uri.parse(source.treeUri), game.relativePath)
+                        } else null
 
-            // 若檔案小於 64 MB 且非光碟映像，讀取 byte array 提供給 need_fullpath=false 的核心
-            val isDiscImage = (game.platform == PlatformType.PS1 || game.platform == PlatformType.PSP)
-            val romBuffer = if (!isDiscImage && staged.length() <= MAX_IN_MEMORY_ROM_BYTES) {
-                try {
-                    staged.readBytes()
-                } catch (e: Exception) {
+                        safBridge.stageCueWithBinFiles(
+                            gameId = game.id,
+                            cueUri = uri,
+                            cueFileName = fileName,
+                            parentDirDoc = parentDoc,
+                            sourceLastModified = game.lastModified,
+                            onProgress = { cur, total ->
+                                val p = if (total > 0) (cur.toFloat() / total.toFloat()) * 0.4f + 0.4f else 0.5f
+                                _sessionState.value = EmulationSessionState.Preparing(AppLanguage.text(R.string.ui_preparing_disc_tracks), p)
+                            }
+                        )
+                    }
+                    // PS1 M3U 多片格式：一併複製 M3U 及所引用的所有光碟 (R2-05, R2-12)
+                    ext == "m3u" || game.entryType == EntryType.M3U_DISC_SET -> {
+                        val source = romSourceRepository.getSource(game.sourceId)
+                        val parentDoc = if (source != null) {
+                            safBridge.resolveParentDirDoc(Uri.parse(source.treeUri), game.relativePath)
+                        } else null
+
+                        safBridge.stageM3uWithDiscs(
+                            gameId = game.id,
+                            m3uUri = uri,
+                            m3uFileName = fileName,
+                            parentDirDoc = parentDoc,
+                            sourceLastModified = game.lastModified,
+                            onProgress = { cur, total ->
+                                val p = if (total > 0) (cur.toFloat() / total.toFloat()) * 0.4f + 0.4f else 0.5f
+                                _sessionState.value = EmulationSessionState.Preparing(AppLanguage.text(R.string.ui_preparing_the_multi_disc_game), p)
+                            }
+                        )
+                    }
+                    // 一般單檔 ROM (含 ISO, SFC, NES, GBA 等)
+                    else -> {
+                        safBridge.stageFile(
+                            gameId = game.id,
+                            uri = uri,
+                            destFileName = fileName,
+                            expectedSizeBytes = game.sizeBytes,
+                            sourceLastModified = game.lastModified,
+                            onProgress = { cur, total ->
+                                val p = if (total > 0) (cur.toFloat() / total.toFloat()) * 0.4f + 0.4f else 0.5f
+                                _sessionState.value = EmulationSessionState.Preparing(AppLanguage.text(R.string.ui_preparing_game_files), p)
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (staged == null || !staged.exists()) {
+                currentGame = null
+                _sessionState.value = EmulationSessionState.Failed(
+                    reason = FailureReason.SOURCE_OFFLINE,
+                    message = AppLanguage.text(stagingError ?: if (!storageManager.checkStorageAvailable())
+                        R.string.launch_storage_full else R.string.launch_source_unreadable)
+                )
+                return@withLock
+            }
+
+            // 5. 載入動態庫與遊戲 (生命週期收斂於專用 emulationDispatcher，解決 R2-06)
+            _sessionState.value = EmulationSessionState.Loading(game.title)
+            val reduceNesSlowdown = game.platform == PlatformType.NES &&
+                settings.nesReduceSlowdown(game.id).first()
+            val resolutionScale = settings.gameResolutionScale(game.id).first()
+            val (coreLoaded, gameLoaded) = withContext(emulationDispatcher) {
+                nativeEmulator.nativeSetNesOverclocking(reduceNesSlowdown)
+                nativeEmulator.nativeSetInternalResolution(
+                    ps1Enhanced = game.platform == PlatformType.PS1 && resolutionScale >= 2,
+                    pspScale = if (game.platform == PlatformType.PSP) resolutionScale else 1
+                )
+                _nesReduceSlowdown.value = reduceNesSlowdown
+                val cLoaded = nativeEmulator.nativeLoadCore(coreFile.absolutePath)
+                if (!cLoaded) return@withContext Pair(false, false)
+
+                // 若檔案小於 64 MB 且非光碟映像，讀取 byte array 提供給 need_fullpath=false 的核心
+                val isDiscImage = (game.platform == PlatformType.PS1 || game.platform == PlatformType.PSP)
+                val romBuffer = if (!isDiscImage && staged.length() <= MAX_IN_MEMORY_ROM_BYTES) {
+                    try {
+                        staged.readBytes()
+                    } catch (e: Exception) {
+                        null
+                    }
+                } else {
                     null
                 }
-            } else {
-                null
-            }
 
-            val gLoaded = nativeEmulator.nativeLoadGame(staged.absolutePath, romBuffer)
-            if (!gLoaded) {
-                nativeEmulator.nativeUnloadCore()
-                return@withContext Pair(true, false)
-            }
-
-            // 7. 配置四人擴充模式 (SFC 啟用真實 Multitap=257，解決 R2-07)
-            configureMultitapPorts(game.platform)
-
-            Pair(true, true)
-        }
-
-        if (!coreLoaded) {
-            _sessionState.value = EmulationSessionState.Failed(
-                reason = FailureReason.MISSING_CORE,
-                message = AppLanguage.text(R.string.ui_unable_to_load_the_libretro_core_value, coreFile.name)
-            )
-            return@withLock
-        }
-
-        if (!gameLoaded) {
-            _sessionState.value = EmulationSessionState.Failed(
-                reason = FailureReason.ROM_CORRUPTED,
-                message = AppLanguage.text(R.string.ui_the_emulator_core_cannot_recognize_or_load_this)
-            )
-            return@withLock
-        }
-
-        // 8. 載入原生 SRAM 存檔 (若存在)
-        val sram = saveRepository.loadSram(game.platform, game.id)
-        if (sram != null && sram.isNotEmpty()) {
-            withContext(emulationDispatcher) {
-                nativeEmulator.nativeSetSramData(sram)
-            }
-        }
-
-        // 9. 自動續玩 (核對 coreVersion 與 formatVersion) (Finding 15)
-        if (autoLoadResumeState) {
-            val stateData = saveRepository.loadStateData(
-                gameId = game.id,
-                coreId = desc.coreId,
-                expectedCoreVersion = desc.version,
-                slotIndex = 0
-            )
-            val restored = stateData != null && withContext(emulationDispatcher) {
-                nativeEmulator.nativeUnserializeState(stateData)
-            }
-            if (!restored) {
-                withContext(emulationDispatcher) {
-                    nativeEmulator.nativeUnloadGame()
+                val gLoaded = nativeEmulator.nativeLoadGame(staged.absolutePath, romBuffer)
+                if (!gLoaded) {
                     nativeEmulator.nativeUnloadCore()
+                    return@withContext Pair(true, false)
                 }
+
+                // 7. 配置四人擴充模式 (SFC 啟用真實 Multitap=257，解決 R2-07)
+                configureMultitapPorts(game.platform)
+
+                Pair(true, true)
+            }
+
+            if (!coreLoaded) {
+                currentGame = null
                 _sessionState.value = EmulationSessionState.Failed(
-                    reason = FailureReason.UNKNOWN,
-                    message = AppLanguage.text(R.string.play_resume_failed)
+                    reason = FailureReason.MISSING_CORE,
+                    message = AppLanguage.text(R.string.ui_unable_to_load_the_libretro_core_value, coreFile.name)
                 )
                 return@withLock
             }
-        }
 
-        withContext(emulationDispatcher) {
-            nativeEmulator.nativeSetAspectRatioMode(settings.gameAspectRatio(game.id).first())
-            nativeEmulator.nativeSetFilterMode(settings.gameFilter(game.id).first())
-            clearRewind()
-            emulatedFrames = 0L
-        }
-        rewindEnabled = supportsRewind(game.platform) && settings.rewindEnabled(game.id).first()
-        skipLatePresentation = settings.frameSkip(game.id).first()
-        _performance.value = Performance()
+            if (!gameLoaded) {
+                currentGame = null
+                _sessionState.value = EmulationSessionState.Failed(
+                    reason = FailureReason.ROM_CORRUPTED,
+                    message = AppLanguage.text(R.string.ui_the_emulator_core_cannot_recognize_or_load_this)
+                )
+                return@withLock
+            }
 
-        // 10. 記錄最近遊玩
-        gameRepository.recordGamePlay(game.id, desc.coreId)
+            // 8. 載入原生 SRAM 存檔：區分無舊檔、讀取失敗與核心拒絕，異常時保護原檔與備份
+            when (val sramResult = saveRepository.loadSramResult(game.platform, game.id)) {
+                SramLoadResult.NotFound -> {
+                    sramWriteProtected = false
+                }
+                SramLoadResult.ReadError -> {
+                    sramWriteProtected = true
+                    withContext(NonCancellable) { releaseRuntimeResources() }
+                    _sessionState.value = EmulationSessionState.Failed(
+                        reason = FailureReason.UNKNOWN,
+                        message = AppLanguage.text(R.string.play_sram_load_failed)
+                    )
+                    return@withLock
+                }
+                is SramLoadResult.Loaded -> {
+                    if (sramResult.bytes.isNotEmpty()) {
+                        val applied = withContext(emulationDispatcher) {
+                            nativeEmulator.nativeSetSramData(sramResult.bytes)
+                        }
+                        if (!applied) {
+                            sramWriteProtected = true
+                            withContext(NonCancellable) { releaseRuntimeResources() }
+                            _sessionState.value = EmulationSessionState.Failed(
+                                reason = FailureReason.UNKNOWN,
+                                message = AppLanguage.text(R.string.play_sram_load_failed)
+                            )
+                            return@withLock
+                        }
+                    }
+                    sramWriteProtected = false
+                }
+            }
 
-        // 11. 正確的啟動順序：先設定狀態標記，再啟動音訊與模擬迴圈；任一步驟失敗時完整回復資源
-        isRunning = true
-        isPaused = !isForeground
-        try {
+            // 9. 自動續玩 (核對 coreVersion 與 formatVersion) (Finding 15)
+            if (autoLoadResumeState) {
+                val stateData = saveRepository.loadStateData(
+                    gameId = game.id,
+                    coreId = desc.coreId,
+                    expectedCoreVersion = desc.version,
+                    slotIndex = 0
+                )
+                val restored = stateData != null && withContext(emulationDispatcher) {
+                    nativeEmulator.nativeUnserializeState(stateData)
+                }
+                if (!restored) {
+                    withContext(NonCancellable) { releaseRuntimeResources() }
+                    _sessionState.value = EmulationSessionState.Failed(
+                        reason = FailureReason.UNKNOWN,
+                        message = AppLanguage.text(R.string.play_resume_failed)
+                    )
+                    return@withLock
+                }
+            }
+
+            val gameAspect = settings.gameAspectRatio(game.id).first()
+            val gameFilter = settings.gameFilter(game.id).first()
+            val gameShader = settings.gameShaderMode(game.id).first()
+            val savedVolume = settings.audioVolume.first()
+            _audioVolume.value = savedVolume
+            val savedCheats = cheatRepository?.loadCheats(game.id).orEmpty()
+            withContext(emulationDispatcher) {
+                nativeEmulator.nativeSetAspectRatioMode(gameAspect)
+                nativeEmulator.nativeSetFilterMode(gameFilter)
+                nativeEmulator.nativeSetShaderMode(gameShader)
+                applyCheatsInternal(savedCheats)
+                clearRewind()
+                emulatedFrames = 0L
+            }
+            rewindEnabled = supportsRewind(game.platform) && settings.rewindEnabled(game.id).first()
+            skipLatePresentation = settings.frameSkip(game.id).first()
+            _performance.value = Performance()
+
+            // 10. 記錄最近遊玩（實際時長改由單調時鐘於暫停／結束時累計）
+            gameRepository.recordGamePlay(game.id, desc.coreId)
+
+            // 11. 啟動音訊與模擬迴圈
+            isRunning = true
+            isPaused = !isForeground
             startAudioStream()
             startEmulationLoop(game)
+            if (!isPaused) markPlaySegmentStart()
+
+            _sessionState.value = if (isPaused) EmulationSessionState.Paused(game)
+                else EmulationSessionState.Running(game = game)
         } catch (e: CancellationException) {
             withContext(NonCancellable) { releaseRuntimeResources() }
+            _sessionState.value = EmulationSessionState.Idle
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start audio or emulation loop", e)
-            releaseRuntimeResources()
+            Log.e(TAG, "Game startup failed", e)
+            withContext(NonCancellable) { releaseRuntimeResources() }
             _sessionState.value = EmulationSessionState.Failed(
                 reason = FailureReason.UNKNOWN,
                 message = AppLanguage.text(R.string.ux_action_failed, e.localizedMessage ?: "")
             )
-            return@withLock
         }
-
-        _sessionState.value = if (isPaused) EmulationSessionState.Paused(game)
-            else EmulationSessionState.Running(game = game)
     }
 
     private suspend fun releaseRuntimeResources() {
         isRunning = false
         isPaused = false
+        resetPlayDuration()
 
         emulationJob?.cancelAndJoin()
         emulationJob = null
 
-        audioJob?.cancelAndJoin()
+        audioJob?.cancel()
+        nativeEmulator.nativeWakeAudio()
+        audioJob?.join()
         audioJob = null
 
         val track = audioTrack
@@ -504,16 +622,8 @@ class EmulatorSession(
         }
     }
 
-    private fun startAudioStream() {
-        val sampleRate = nativeEmulator.nativeGetSampleRate().toInt().coerceAtLeast(11025)
-        val minBuffer = AudioTrack.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_OUT_STEREO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        val bufferSize = minBuffer.coerceAtLeast(2048)
-
-        audioTrack = AudioTrack.Builder()
+    private fun buildAudioTrack(sampleRate: Int, bufferSize: Int, performanceMode: Int): AudioTrack =
+        AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_GAME)
@@ -529,10 +639,38 @@ class EmulatorSession(
             )
             .setBufferSizeInBytes(bufferSize)
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .setPerformanceMode(performanceMode)
             .build()
 
-        audioTrack?.play()
+    private fun startAudioStream() {
+        val sampleRate = nativeEmulator.nativeGetSampleRate().toInt().coerceAtLeast(11025)
+        val minBuffer = AudioTrack.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_OUT_STEREO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        val bufferSize = minBuffer.coerceAtLeast(2048)
+
+        val track = try {
+            buildAudioTrack(sampleRate, bufferSize, AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .also {
+                    it.setVolume(_audioVolume.value)
+                    it.play()
+                }
+        } catch (e: Exception) {
+            Log.w(TAG, "Low-latency AudioTrack unavailable, falling back to default mode", e)
+            try {
+                buildAudioTrack(sampleRate, bufferSize, AudioTrack.PERFORMANCE_MODE_NONE)
+                    .also {
+                        it.setVolume(_audioVolume.value)
+                        it.play()
+                    }
+            } catch (fallbackError: Exception) {
+                Log.e(TAG, "AudioTrack init failed, continuing without audio output", fallbackError)
+                null
+            }
+        }
+        audioTrack = track
 
         audioJob = coroutineScope.launch(Dispatchers.IO) {
             val audioBuffer = ShortArray(1024)
@@ -572,8 +710,15 @@ class EmulatorSession(
                 }
                 val readCount = nativeEmulator.nativeReadAudioSamples(audioBuffer)
                 if (readCount > 0 && !suppressOutput) {
+                    val track = audioTrack
+                    if (track == null) {
+                        delay(5)
+                        continue
+                    }
                     if (speed == 1f) {
-                        audioTrack?.write(audioBuffer, 0, readCount)
+                        if (!writeAudioSamples(track, audioBuffer, readCount)) {
+                            delay(20)
+                        }
                         continue
                     }
                     // Low-pass before reducing the sample rate. Keep filter history and
@@ -603,12 +748,40 @@ class EmulatorSession(
                         historyFrame = (historyFrame + 1) and 63
                     }
                     sourceFramePosition -= frameCount
-                    audioTrack?.write(outputBuffer, 0, outputSamples)
-                } else {
-                    delay(1)
+                    if (outputSamples > 0 && !writeAudioSamples(track, outputBuffer, outputSamples)) {
+                        delay(20)
+                    }
+                } else if (suppressOutput) {
+                    delay(5)
+                } else if (!isRunning || !isActive) {
+                    break
                 }
             }
         }
+    }
+
+    private suspend fun writeAudioSamples(track: AudioTrack, buffer: ShortArray, count: Int): Boolean {
+        var offset = 0
+        var zeroWrites = 0
+        while (offset < count && isRunning && !isPaused) {
+            currentCoroutineContext().ensureActive()
+            val written = track.write(buffer, offset, count - offset)
+            when {
+                written > 0 -> {
+                    offset += written
+                    zeroWrites = 0
+                }
+                written == 0 -> {
+                    if (++zeroWrites >= 3) return false
+                    delay(1)
+                }
+                else -> {
+                    Log.w(TAG, "AudioTrack.write failed with code $written")
+                    return false
+                }
+            }
+        }
+        return true
     }
 
     private fun fastForwardFilter(speed: Float): DoubleArray {
@@ -635,8 +808,7 @@ class EmulatorSession(
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
             var nextFrameTime = System.nanoTime()
             var frameCounter = 0
-            var lastFpsCalc = System.currentTimeMillis()
-            var currentCalculatedFps = targetFps
+            var lastFpsCalc = android.os.SystemClock.elapsedRealtime()
             var previousSpeed = _playbackSpeed.value
             var renderCredit = 0.0
             var frameWorkNs = 0L
@@ -644,7 +816,6 @@ class EmulatorSession(
             var presented = 0
             var skippedLast = false
             val rewindInterval = (targetFps / 2).toInt().coerceAtLeast(1)
-            lastFpsCalc = android.os.SystemClock.elapsedRealtime()
 
             while (isActive && isRunning) {
                 if (isPaused) {
@@ -689,22 +860,24 @@ class EmulatorSession(
 
                 val now = android.os.SystemClock.elapsedRealtime()
                 if (now - lastFpsCalc >= 1000) {
-                    currentCalculatedFps = (frameCounter * 1000.0f) / (now - lastFpsCalc)
-                    _performance.value = Performance(frameWorkNs / frameCounter / 1_000_000f, lateFrames,
-                        presented * 1000f / (now - lastFpsCalc), targetFps * speed, audioTrack?.underrunCount ?: 0)
+                    val elapsedMs = now - lastFpsCalc
+                    val currentCalculatedFps = (frameCounter * 1000.0f) / elapsedMs
+                    val underruns = nativeEmulator.nativeGetAudioUnderruns()
+                    val outputUnderruns = audioTrack?.let { track ->
+                        runCatching { track.underrunCount }.getOrDefault(0)
+                    } ?: 0
+                    _performance.value = Performance(
+                        fps = currentCalculatedFps,
+                        frameMs = frameWorkNs / frameCounter / 1_000_000f,
+                        lateFrames = lateFrames,
+                        presentedFps = presented * 1000f / elapsedMs,
+                        targetFps = targetFps * speed,
+                        audioUnderruns = underruns,
+                        outputUnderruns = outputUnderruns
+                    )
                     frameCounter = 0
                     frameWorkNs = 0L; lateFrames = 0; presented = 0
                     lastFpsCalc = now
-
-                    val underruns = nativeEmulator.nativeGetAudioUnderruns()
-                    _sessionState.update { state ->
-                        if (isPaused) state else EmulationSessionState.Running(
-                            game = game,
-                            fps = currentCalculatedFps,
-                            audioUnderruns = underruns,
-                            isPaused = false
-                        )
-                    }
                 }
 
                 val acceleratedPeriodNs = (framePeriodNs / speed).toLong()
@@ -726,24 +899,27 @@ class EmulatorSession(
     fun pause() {
         if (!isRunning || isPaused) return
         isPaused = true
+        markPlaySegmentStop()
         val g = currentGame ?: return
         _sessionState.value = EmulationSessionState.Paused(g)
     }
 
-    fun resume() {
-        if (!isRunning || !isPaused || _checkpointSaving.value || !isForeground) return
+    fun resume(): Boolean {
+        if (!isRunning || !isPaused || _checkpointSaving.value || !isForeground) return false
         isPaused = false
-        val g = currentGame ?: return
+        markPlaySegmentStart()
+        val g = currentGame ?: return false
         _sessionState.value = EmulationSessionState.Running(g)
+        return true
     }
 
-    fun reset() {
-        if (isRunning) {
-            coroutineScope.launch(emulationDispatcher) {
-                nativeEmulator.nativeReset()
-                clearRewind()
-            }
+    suspend fun reset(): Boolean = sessionMutex.withLock {
+        if (!isRunning) return@withLock false
+        withContext(emulationDispatcher) {
+            nativeEmulator.nativeReset()
+            clearRewind()
         }
+        true
     }
 
     suspend fun awaitPausedFrame() = withContext(emulationDispatcher) { }
@@ -781,11 +957,15 @@ class EmulatorSession(
     }
 
     suspend fun setDiskIndex(index: Int): Boolean = withContext(emulationDispatcher) {
-        nativeEmulator.nativeSetDiskIndex(index)
+        if (!isRunning) false else nativeEmulator.nativeSetDiskIndex(index)
     }
 
     suspend fun getDiskCount(): Int = withContext(emulationDispatcher) {
-        nativeEmulator.nativeGetDiskCount()
+        if (!isRunning) 0 else nativeEmulator.nativeGetDiskCount()
+    }
+
+    suspend fun getCurrentDiskIndex(): Int = withContext(emulationDispatcher) {
+        if (!isRunning) -1 else nativeEmulator.nativeGetCurrentDiskIndex()
     }
 
     /**
@@ -801,11 +981,15 @@ class EmulatorSession(
         val g = currentGame
         val saved = if (!forceDiscard && g != null && isRunning) {
             saveProgressInternal(g, thumbnailPath)
-        } else StopSessionResult(success = true, sramSaved = false, stateSaved = false)
+        } else {
+            if (g != null && isRunning) runCatching { flushPlayDuration(g) }
+            StopSessionResult(success = true, sramSaved = false, stateSaved = false)
+        }
         if (!saved.success) return saved
 
         // 停止背景協程與釋放原生資源
         releaseRuntimeResources()
+        sramWriteProtected = false
         _checkpointError.value = null
         _sessionState.value = EmulationSessionState.Idle
         return saved
@@ -817,15 +1001,19 @@ class EmulatorSession(
         var errorMsg: String? = null
 
         try {
-            // 1. 嘗試保存原生電池 SRAM (於專用 emulationDispatcher 執行 JNI)
-            val sram = withContext(emulationDispatcher) {
-                nativeEmulator.nativeGetSramData()
-            }
-            if (sram != null && sram.isNotEmpty()) {
-                val ok = saveRepository.saveSram(g.platform, g.id, sram)
-                if (!ok) {
-                    sramSaved = false
-                    errorMsg = AppLanguage.text(R.string.ui_unable_to_write_the_game_save_storage_full)
+            runCatching { flushPlayDuration(g) }
+
+            // 1. 嘗試保存原生電池 SRAM (若原檔受保護則略過寫入，避免覆寫原檔與備份)
+            if (!sramWriteProtected) {
+                val sram = withContext(emulationDispatcher) {
+                    nativeEmulator.nativeGetSramData()
+                }
+                if (sram != null && sram.isNotEmpty()) {
+                    val ok = saveRepository.saveSram(g.platform, g.id, sram)
+                    if (!ok) {
+                        sramSaved = false
+                        errorMsg = AppLanguage.text(R.string.ui_unable_to_write_the_game_save_storage_full)
+                    }
                 }
             }
 
@@ -873,8 +1061,38 @@ class EmulatorSession(
         nativeEmulator.nativeSurfaceDestroyed()
     }
 
+    private fun applyCheatsInternal(cheats: List<CheatEntry>) {
+        nativeEmulator.nativeResetCheats()
+        cheats.asSequence()
+            .filter { it.enabled && it.code.isNotBlank() }
+            .forEachIndexed { index, cheat ->
+                nativeEmulator.nativeSetCheat(index, true, cheat.code.trim())
+            }
+    }
+
+    suspend fun applyCheats(cheats: List<CheatEntry>) = sessionMutex.withLock {
+        if (!isRunning) return@withLock
+        withContext(emulationDispatcher) {
+            applyCheatsInternal(cheats)
+        }
+    }
+
     fun setFilterMode(bilinear: Boolean) {
         nativeEmulator.nativeSetFilterMode(bilinear)
+    }
+
+    fun setShaderMode(mode: Int) {
+        nativeEmulator.nativeSetShaderMode(mode.coerceIn(0, 2))
+    }
+
+    suspend fun setInternalResolution(platform: PlatformType, scale: Int) = sessionMutex.withLock {
+        if (platform != PlatformType.PS1 && platform != PlatformType.PSP) return@withLock
+        withContext(emulationDispatcher) {
+            nativeEmulator.nativeSetInternalResolution(
+                ps1Enhanced = platform == PlatformType.PS1 && scale >= 2,
+                pspScale = if (platform == PlatformType.PSP) scale.coerceIn(1, 3) else 1
+            )
+        }
     }
 
     fun setAspectRatioMode(mode: Int) {

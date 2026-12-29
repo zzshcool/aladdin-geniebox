@@ -40,7 +40,7 @@
     <string name="ui_keep_your_favorites_here">把喜歡的遊戲留在這裡</string>
     <string name="ui_your_next_game_starts_here">下一場遊戲，從這裡開始</string>
     <string name="ui_start_your_collection_with_a_folder">你的收藏，從一個資料夾開始</string>
-    <string name="ui_try_another_name_or_search_by_pinyin">換個名稱，或試試拼音搜尋。</string>
+    <string name="ui_try_another_name_or_search_by_pinyin">換個名稱，或試試拼音／注音搜尋。</string>
     <string name="ui_add_a_game_folder_from_your_phone_usb">加入手機、USB 或 SD 卡裡的遊戲資料夾。</string>
     <string name="ui_manage_game_folders">管理遊戲資料夾</string>
     <string name="ui_add_game_folder">加入遊戲資料夾</string>
@@ -69,7 +69,7 @@
     <string name="ui_scan_complete_value_games_found">掃描完成，共 %1$s 款遊戲！</string>
     <string name="ui_settings_67">設定與系統管理</string>
     <string name="ui_controller_assignment_p1_p4">控制器指派 (P1–P4)</string>
-    <string name="ui_connect_usb_bluetooth_or_receiver_based_controllers_press">支援 USB Hub 四手把、四藍牙手把或混用。按手把任意鍵可自動綁定至空槽位。</string>
+    <string name="ui_connect_usb_bluetooth_or_receiver_based_controllers_press">支援 USB Hub 與藍牙四手把混用；按手把任意鍵可自動綁定至空槽位。</string>
     <string name="ui_player_value">玩家 %1$s</string>
     <string name="ui_connected">已連線</string>
     <string name="ui_no_controller_detected">未偵測到手把</string>
@@ -116,7 +116,7 @@
     <string name="ui_about_aladdin_geniebox">關於 阿拉丁 GenieBox</string>
     <string name="ui_project_license_gnu_general_public_license_v3_0">主專案授權：GNU General Public License v3.0 (GPL-3.0)</string>
     <string name="ui_emulator_cores_fceumm_gpl_2_0_gambatte_gpl">支援核心：FCEUmm (GPL-2.0)、Gambatte (GPL-2.0)、mGBA (MPL-2.0)、Snes9x (Non-commercial)、PCSX ReARMed (GPL-2.0)、PPSSPP (GPL-2.0)</string>
-    <string name="ui_works_offline_with_no_ads_or_telemetry_no">本軟體離線執行，無網路遙測、無廣告，不內建任何未授權商業 ROM 或 BIOS。</string>
+    <string name="ui_works_offline_with_no_ads_or_telemetry_no">除檢查更新外全程離線執行，無遙測、無廣告，不內建任何未授權商業 ROM 或 BIOS。</string>
     <string name="ui_source_offline">來源離線</string>
     <string name="ui_unassigned">未指派</string>
     <string name="ui_game_controller">遊戲控制器</string>
